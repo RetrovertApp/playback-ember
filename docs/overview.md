@@ -61,8 +61,9 @@ An `.emr` (magic `EMBR`) is a sectioned container:
 - **INFO** — optional title / author / comment.
 - **META** — playback parameters: sample rate, song length, render shape,
   channel layout.
-- **PDAT** — the synth's data: instruments, patterns, precomputed tables —
-  whatever the original code read.
+- **PDAT** — the synth's data: whatever the original code read — instrument
+  definitions, the song's note/sequence data in the synth's native form,
+  precomputed tables.
 - **EIR** — the code payload: the lifted synth as Ember IR.
 - **TRAK** — optional decoded tracker model (patterns, order lists, rows), for
   synth families that have a tracker structure worth displaying.
