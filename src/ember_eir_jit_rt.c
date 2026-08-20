@@ -1,11 +1,6 @@
-/*
- * ember_eir_jit_rt.c — ISA-independent half of the EIR JIT (see the header).
- *
- * Lifted verbatim out of the x64 backend when the AArch64 backend landed
- * (issue #65): the runtime math decides the rendered audio and the flat-region
- * memory model decides what faults, so neither may exist twice with a chance to
- * drift. The per-ISA files own codegen and nothing else.
- */
+// ISA-independent half of the EIR JIT (see the header). Lifted verbatim out of the x64 backend when the
+// AArch64 backend landed (issue #65): the runtime math decides the rendered audio and the flat-region
+// memory model decides what faults, so neither may exist twice with a chance to drift.
 
 #include "ember_eir_jit_rt.h"
 
@@ -24,15 +19,19 @@
 #include <unistd.h>
 #endif
 
-/* ======================================================================== */
-/* Runtime math (the player-shipped implementations) — bit-identical to the  */
-/* interpreter's run_callee so the two render the same audio.                */
-/* ======================================================================== */
-/* llvm.round as LLVM lowers it on x86 — must match the interpreter's
- * round_llvm_x86 (ember_eir_interp.c), which matches the native reference. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Runtime math (the player-shipped implementations) — bit-identical to the interpreter's run_callee so the
+// two render the same audio.
+//
+// llvm.round as LLVM lowers it on x86; must match round_llvm_x86 in ember_eir_interp.c, which matches the
+// native reference.
+
 static double jit_round_llvm_x86(double x) {
     return trunc(x + copysign(0.5, x));
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static double jit_inline_sin(double x) {
     double inv_2pi = 1.0 / (2.0 * 3.14159265358979323846);
     double n = jit_round_llvm_x86(x * inv_2pi);
@@ -58,6 +57,9 @@ static double jit_inline_sin(double x) {
     r = 1.0 + r * x2;
     return xr * r;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static double jit_inline_exp2(double x) {
     double xi = floor(x);
     double xf = x - xi;
@@ -81,6 +83,9 @@ static double jit_inline_exp2(double x) {
     memcpy(&pow2i, &bits, 8);
     return r * pow2i;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static double jit_inline_log2(double x) {
     uint64_t bits;
     memcpy(&bits, &x, 8);
@@ -103,6 +108,8 @@ static double jit_inline_log2(double x) {
     return e_f64 + ln_m * 1.4426950408889634;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 double eir_jit_callee(int callee, double a, double b) {
     switch (callee) {
         case EIR_CALL_FLOOR:
@@ -112,7 +119,7 @@ double eir_jit_callee(int callee, double a, double b) {
         case EIR_CALL_TRUNC:
             return trunc(a);
         case EIR_CALL_ROUND:
-            /* llvm.round's lowered form, matching the interpreter (issue #73). */
+            // llvm.round's lowered form, matching the interpreter (issue #73).
             return jit_round_llvm_x86(a);
         case EIR_CALL_NEARBYINT:
             return nearbyint(a);
@@ -141,37 +148,31 @@ double eir_jit_callee(int callee, double a, double b) {
     }
 }
 
-/* ======================================================================== */
-/* Alloca arena — process-global stack pointer the compiled ALLOCA op bumps,  */
-/* saved/restored per alloca-bearing frame (interpreter's alloca_sp mirror).  */
-/* ======================================================================== */
+// Alloca arena — process-global stack pointer the compiled ALLOCA op bumps, saved/restored per
+// alloca-bearing frame (mirrors the interpreter's alloca_sp).
 uint64_t eir_jit_alloca_sp = 0;
 uint64_t eir_jit_alloca_limit = 0;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 void eir_jit_set_alloca(uint64_t sp, uint64_t limit) {
     eir_jit_alloca_sp = sp;
     eir_jit_alloca_limit = limit;
 }
 
-/* ======================================================================== */
-/* Guard-reserved flat memory (ADR 0005 §5).                                  */
-/* ======================================================================== */
-/* EIR_JIT_RESERVE / EIR_JIT_GUARD / EIR_JIT_MAX_ACCESS live in ember_eir_jit.h,
- * next to EirJitMem — the fault test asserts against the same numbers.
- *
- * PROT_NONE guard bands around the 4 GiB window (issue #76). Folded
- * [base_reg + va + disp] addressing computes the UN-wrapped 64-bit sum: with
- * va in [0, 2^32) and disp in [-2^31, 2^31) the first byte touched stays inside
- * [-2 GiB, 4 GiB + 2 GiB), so an access whose u32 sum would wrap faults on a
- * guard band — exactly where the interpreter's mem_ok bound check hard-fails
- * (any wrapped VA lands far outside the usable window in practice).
- *
- * The bands are asymmetric because that interval bounds the FIRST byte only.
- * The bottom is exact: the largest negative displacement reaches base - 2 GiB,
- * the first byte of the reservation. The top is not: the maximum sum is
- * base + (2^32 - 1) + (2^31 - 1) = base + 6 GiB - 2, and a 16-byte access there
- * runs 14 bytes past base + 6 GiB. So the top band is EIR_JIT_MAX_ACCESS taller
- * (page-rounded), which is issue #121. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Guard-reserved flat memory (ADR 0005 §5). EIR_JIT_RESERVE / EIR_JIT_GUARD / EIR_JIT_MAX_ACCESS live in
+// ember_eir_jit.h next to EirJitMem — the fault test asserts against the same numbers.
+//
+// PROT_NONE guard bands surround the 4 GiB window (issue #76). Folded [base_reg + va + disp] addressing
+// computes the UN-wrapped 64-bit sum: with va in [0, 2^32) and disp in [-2^31, 2^31) the first byte touched
+// stays inside [-2 GiB, 4 GiB + 2 GiB), so an access whose u32 sum would wrap faults on a guard band —
+// where the interpreter's mem_ok bound check hard-fails.
+//
+// The bands are asymmetric because that interval bounds the FIRST byte only. The bottom is exact: the
+// largest negative displacement reaches base - 2 GiB. The top is not: the maximum sum is
+// base + (2^32 - 1) + (2^31 - 1) = base + 6 GiB - 2, and a 16-byte access there runs 14 bytes past
+// base + 6 GiB, so the top band is EIR_JIT_MAX_ACCESS taller (page-rounded). Issue #121.
 
 int eir_jit_mem_reserve(EirJitMem* mem, uint64_t usable, char* err, size_t errlen) {
     memset(mem, 0, sizeof(*mem));
@@ -190,8 +191,7 @@ int eir_jit_mem_reserve(EirJitMem* mem, uint64_t usable, char* err, size_t errle
             snprintf(err, errlen, "usable memory %llu exceeds 4 GiB reservation", (unsigned long long)usable);
         return -1;
     }
-    /* Reserve guard + 4 GiB + top guard as PROT_NONE; every byte of every folded
-     * base+disp access lands inside. */
+    // Guard + 4 GiB + top guard as PROT_NONE; every byte of every folded base+disp access lands inside.
     uint64_t guard_hi = (EIR_JIT_GUARD + EIR_JIT_MAX_ACCESS + (uint64_t)pg - 1) & ~((uint64_t)pg - 1);
     uint64_t total = EIR_JIT_GUARD + EIR_JIT_RESERVE + guard_hi;
 #if defined(_WIN32)
@@ -210,11 +210,8 @@ int eir_jit_mem_reserve(EirJitMem* mem, uint64_t usable, char* err, size_t errle
     }
 #endif
     uint8_t* base = (uint8_t*)raw + EIR_JIT_GUARD;
-    /* Make the low `rw` bytes readable/writable; everything else stays a
-     * PROT_NONE guard so an out-of-range displacement faults cleanly instead of
-     * hitting the host. Pages commit lazily (the original mapping is
-     * MAP_NORESERVE), so a large rw window costs address space, not memory —
-     * same as the interpreter's mmap. */
+    // Only the low `rw` bytes go RW; the rest stays a no-access guard. Pages commit lazily,
+    // so a large rw window costs address space, not memory — same as the interpreter's mmap.
     if (rw
 #if defined(_WIN32)
         && VirtualAlloc(base, (SIZE_T)rw, MEM_COMMIT, PAGE_READWRITE) == NULL
@@ -237,6 +234,8 @@ int eir_jit_mem_reserve(EirJitMem* mem, uint64_t usable, char* err, size_t errle
     return 0;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 void eir_jit_mem_free(EirJitMem* mem) {
     if (mem->base) {
 #if defined(_WIN32)
@@ -248,6 +247,8 @@ void eir_jit_mem_free(EirJitMem* mem) {
     mem->base = NULL;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 double eir_jit_now_ms(void) {
 #if defined(_WIN32)
     return (double)GetTickCount64();
@@ -258,14 +259,17 @@ double eir_jit_now_ms(void) {
 #endif
 }
 
-/* ======================================================================== */
-/* Cursor over an EIR byte stream (mirrors the interpreter's decoder).        */
-/* ======================================================================== */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Cursor over an EIR byte stream (mirrors the interpreter's decoder).
+
 void eir_jit_cur_init(EirJitCur* c, const uint8_t* base, uint32_t off, uint32_t len) {
     c->p = base + off;
     c->end = base + off + len;
     c->overrun = 0;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 uint8_t eir_jit_cur_u8(EirJitCur* c) {
     if (c->p >= c->end) {
         c->overrun = 1;
@@ -273,6 +277,9 @@ uint8_t eir_jit_cur_u8(EirJitCur* c) {
     }
     return *c->p++;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 uint64_t eir_jit_cur_uleb(EirJitCur* c) {
     uint64_t r = 0;
     int shift = 0;
@@ -287,6 +294,9 @@ uint64_t eir_jit_cur_uleb(EirJitCur* c) {
     }
     return r;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 int64_t eir_jit_cur_sleb(EirJitCur* c) {
     int64_t r = 0;
     int shift = 0;
@@ -300,6 +310,9 @@ int64_t eir_jit_cur_sleb(EirJitCur* c) {
         r |= -((int64_t)1 << shift);
     return r;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 void eir_jit_read_regs(EirJitCur* c, unsigned n, unsigned* out) {
     unsigned bytes = (n + 1) / 2, produced = 0;
     for (unsigned i = 0; i < bytes; i++) {
@@ -310,6 +323,9 @@ void eir_jit_read_regs(EirJitCur* c, unsigned n, unsigned* out) {
             out[produced++] = (unsigned)(b & 0xf);
     }
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 unsigned eir_jit_popcount8(uint8_t x) {
     unsigned n = 0;
     while (x) {
@@ -318,6 +334,9 @@ unsigned eir_jit_popcount8(uint8_t x) {
     }
     return n;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 unsigned eir_jit_type_bits(int t) {
     switch ((EirType)t) {
         case EIR_T_I1:
@@ -344,6 +363,9 @@ unsigned eir_jit_type_bits(int t) {
             return 0;
     }
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 uint64_t eir_jit_width_mask(unsigned bits) {
     return bits >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << bits) - 1);
 }

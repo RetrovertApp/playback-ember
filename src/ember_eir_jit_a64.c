@@ -1,39 +1,29 @@
-/*
- * ember_eir_jit_a64.c — AArch64 (NEON) JIT backend for the Ember register IR.
- *
- * The a64 half of ADR 0005 §3, mirroring tools/ember_eir_jit.c op for op: each
- * IR op lowers to one short fixed AArch64 sequence in a single linear pass, with
- * EIR INT/VEC registers pinned onto a static physical role table (no
- * compile-time register allocation — the serializer already colored the module
- * to the fixed budget). The reference interpreter (ember_eir_interp.c) is the
- * correctness anchor; this backend must reproduce its per-op semantics, and
- * where the x64 backend deliberately reproduces an x86 quirk (fptosi's integer
- * indefinite, MINSD/MAXSD operand order) this file reproduces the same quirk so
- * the two backends agree, not merely so each agrees with hardware.
- *
- * Register roles (AAPCS64):
- *   x28         : pinned flat-memory base (host pointer to virtual address 0)
- *   x0..x13     : EIR INT registers 0..13 — the whole budget is physical here,
- *                 so unlike x64 there are no frame-homed INT registers
- *   x14, x15    : address scratch          x16, x17 : general scratch
- *   x18         : platform register — never touched
- *   x29,x30,sp  : frame pointer / link register / machine stack
- *   v0..v11     : EIR VEC registers 0..11
- *   v16, v17    : general FP scratch       v18, v19 : fcmp-combine scratch
- *   v20..v31    : per-function constant cache (see "Prologue constant cache")
- * The EIR mem-base register (index == int_budget) always reads 0; folded memory
- * accesses add x28 at the machine level so a computed pointer is a plain VA.
- *
- * Whole modules compile into ONE code buffer: internal calls are direct `bl`
- * branches with the same caller-saves convention the x64 backend uses. Any op
- * the backend cannot lower is a hard error (never a silent skip — the
- * lifter/backend rule in CLAUDE.md).
- *
- * W^X: code is written to a private RW mapping and flipped to RX (Linux) or
- * written through a MAP_JIT mapping with the per-thread write-protect toggle
- * (Apple), then the instruction cache is invalidated — an a64 core will happily
- * execute stale instruction-cache lines otherwise.
- */
+// AArch64 (NEON) JIT backend for the Ember register IR — the a64 half of ADR 0005 §3, mirroring
+// tools/ember_eir_jit.c op for op: each IR op lowers to one short fixed sequence in a single linear pass,
+// with EIR registers pinned onto a static physical role table (the serializer already colored the module to
+// the fixed budget, so there is no register allocation here). The reference interpreter
+// (ember_eir_interp.c) is the correctness anchor, and where the x64 backend deliberately reproduces an x86
+// quirk (fptosi's integer indefinite, MINSD/MAXSD operand order) this file reproduces the same quirk — the
+// two backends must agree with each other, not merely each with hardware.
+//
+// Register roles (AAPCS64):
+//   x28         : pinned flat-memory base (host pointer to virtual address 0)
+//   x0..x13     : EIR INT registers 0..13 — the whole budget is physical, so unlike x64 none are frame-homed
+//   x14, x15    : address scratch          x16, x17 : general scratch
+//   x18         : platform register — never touched
+//   x29,x30,sp  : frame pointer / link register / machine stack
+//   v0..v11     : EIR VEC registers 0..11
+//   v16, v17    : general FP scratch       v18, v19 : fcmp-combine scratch
+//   v20..v31    : per-function constant cache (see "Prologue constant cache")
+// The EIR mem-base register (index == int_budget) always reads 0; folded memory accesses add x28 at the
+// machine level so a computed pointer is a plain VA.
+//
+// Whole modules compile into ONE code buffer: internal calls are direct `bl` branches with the same
+// caller-saves convention as x64. Any op the backend cannot lower is a hard error, never a silent skip.
+//
+// W^X: code is written to a private RW mapping and flipped to RX (Linux), or written through a MAP_JIT
+// mapping with the per-thread write-protect toggle (Apple), then the instruction cache is invalidated — an
+// a64 core will happily execute stale i-cache lines otherwise.
 
 #include "ember_eir_jit.h"
 
@@ -53,8 +43,8 @@
 #include <pthread.h>
 #endif
 
-/* Short local names for the shared runtime/decoder (ember_eir_jit_rt.h), which
- * both backends walk with identical code. */
+// Short local names for the shared runtime/decoder (ember_eir_jit_rt.h), which both backends walk with
+// identical code.
 typedef EirJitCur Cur;
 typedef EirJitV128 JV128;
 #define cur_init eir_jit_cur_init
@@ -69,20 +59,20 @@ typedef EirJitV128 JV128;
 #define g_alloca_sp eir_jit_alloca_sp
 #define g_alloca_limit eir_jit_alloca_limit
 
-/* ======================================================================== */
-/* AArch64 assembler                                                          */
-/* ======================================================================== */
+// ===================================== AArch64 assembler =====================================
+
 typedef struct {
     uint8_t* buf;
     size_t len;
     size_t cap;
     int oom;
-    /* Latches when a locally-patched branch displacement did not fit its field.
-     * Every such site jumps only a few instructions, but masking an overflowed
-     * offset would silently branch somewhere else — the compile fails instead
-     * (checked with `oom` at the end of each function). */
+    // Latches when a locally-patched branch displacement did not fit its field. Every such site jumps only
+    // a few instructions, but masking an overflowed offset would silently branch somewhere else, so the
+    // compile fails instead (checked alongside `oom` at the end of each function).
     int range_err;
 } Asm;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static void a_reserve(Asm* a, size_t n) {
     if (a->len + n <= a->cap)
@@ -98,7 +88,10 @@ static void a_reserve(Asm* a, size_t n) {
     a->buf = nb;
     a->cap = nc;
 }
-/* Every AArch64 instruction is one little-endian 32-bit word. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Every AArch64 instruction is one little-endian 32-bit word.
+
 static void e32(Asm* a, uint32_t w) {
     a_reserve(a, 4);
     if (a->oom)
@@ -108,11 +101,17 @@ static void e32(Asm* a, uint32_t w) {
     a->buf[a->len++] = (uint8_t)((w >> 16) & 0xff);
     a->buf[a->len++] = (uint8_t)((w >> 24) & 0xff);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void e64(Asm* a, uint64_t v) {
     e32(a, (uint32_t)v);
     e32(a, (uint32_t)(v >> 32));
 }
-/* Overwrite an already-emitted word (branch/pool fixups). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Overwrite an already-emitted word (branch/pool fixups).
+
 static void patch32(Asm* a, size_t at, uint32_t w) {
     if (a->oom || at + 4 > a->len)
         return;
@@ -122,7 +121,7 @@ static void patch32(Asm* a, size_t at, uint32_t w) {
     a->buf[at + 3] = (uint8_t)((w >> 24) & 0xff);
 }
 
-/* Condition codes (invert == cc ^ 1, as on x86). */
+// Condition codes (invert == cc ^ 1, as on x86).
 #define CC_EQ 0
 #define CC_NE 1
 #define CC_HS 2
@@ -138,17 +137,21 @@ static void patch32(Asm* a, size_t at, uint32_t w) {
 #define CC_GT 12
 #define CC_LE 13
 
-#define ZR 31 /* XZR in the shifted-register / logical forms */
+#define ZR 31 // XZR in the shifted-register / logical forms
 
-/* ---- Data processing ------------------------------------------------------ */
-/* MOVZ/MOVN/MOVK: opc 0=MOVN, 2=MOVZ, 3=MOVK. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ---- Data processing ----
+// MOVZ/MOVN/MOVK: opc 0=MOVN, 2=MOVZ, 3=MOVK.
+
 static void mov_wide(Asm* a, int sf, int opc, int Rd, uint16_t imm, int shift) {
     e32(a, ((uint32_t)sf << 31) | ((uint32_t)opc << 29) | (0x25u << 23) | ((uint32_t)shift << 21) | ((uint32_t)imm << 5)
                | (uint32_t)Rd);
 }
-/* Materialize a 64-bit constant, MOVZ- or MOVN-seeded by whichever needs fewer
- * MOVKs (a value like -1 or a sign-extended sleb costs one instruction instead
- * of four). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Materialize a 64-bit constant, MOVZ- or MOVN-seeded by whichever needs fewer MOVKs (a value like -1 or a
+// sign-extended sleb then costs one instruction instead of four).
+
 static void mov_ri(Asm* a, int Rd, uint64_t imm) {
     if (imm == 0) {
         mov_wide(a, 1, 2, Rd, 0, 0);
@@ -168,7 +171,7 @@ static void mov_ri(Asm* a, int Rd, uint64_t imm) {
         for (int i = 0; i < 4 && first < 0; i++)
             if ((uint16_t)(inv >> (16 * i)))
                 first = i;
-        if (first < 0) { /* imm == ~0 */
+        if (first < 0) { // imm == ~0
             mov_wide(a, 1, 0, Rd, 0, 0);
             return;
         }
@@ -193,214 +196,339 @@ static void mov_ri(Asm* a, int Rd, uint64_t imm) {
             mov_wide(a, 1, 3, Rd, h, i);
     }
 }
-/* ADD/SUB (immediate). Rd/Rn == 31 means SP in this form — callers must never
- * pass the mem-base's "reads as zero" register here (int_operand materializes a
- * real zero instead). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ADD/SUB (immediate). Rd/Rn == 31 means SP in this form, so callers must never pass the mem-base's
+// "reads as zero" register here (int_operand materializes a real zero instead).
+
 static void addsub_imm(Asm* a, int sf, int op, int S, int Rd, int Rn, uint32_t imm12, int sh) {
     e32(a, ((uint32_t)sf << 31) | ((uint32_t)op << 30) | ((uint32_t)S << 29) | (0x22u << 23) | ((uint32_t)sh << 22)
                | ((imm12 & 0xfffu) << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* ADD/SUB (shifted register); Rd/Rn == 31 means XZR here. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ADD/SUB (shifted register); Rd/Rn == 31 means XZR here.
+
 static void addsub_reg(Asm* a, int sf, int op, int S, int Rd, int Rn, int Rm, int shift, int imm6) {
     e32(a, ((uint32_t)sf << 31) | ((uint32_t)op << 30) | ((uint32_t)S << 29) | (0x0Bu << 24) | ((uint32_t)shift << 22)
                | ((uint32_t)Rm << 16) | ((uint32_t)imm6 << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* ADD (extended register), 64-bit: `add Rd, Rn, Wm, uxtw #0`. The only extended
- * form this backend emits, and the only one it needs: every host pointer it
- * builds is the flat base plus a guest VA, and UXTW is what bounds that VA to
- * the 4 GiB window (issue #119). Rn == 31 means SP here, so this must not be
- * called with Rn == ZR.
- *
- * Unlike the UXTW in `ldst_reg` this one is NOT free: an A76 ALU op carrying an
- * extend is 2 cycles where the shifted form with shift 0 is 1, and the two call
- * sites are the whole of a64's measured 0.8-1.8% regression — the addressing
- * mode alone measures -0.03% (`docs/history/2026-08-02-base-narrowing-as-landed.md`).
- * The recovery is to narrow inside `mem_addr` (`sf = 0`) so both callers can go
- * back to the plain shifted add; not attempted with #119. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ADD (extended register), 64-bit: `add Rd, Rn, Wm, uxtw #0`. The only extended form emitted and the only
+// one needed: every host pointer built here is the flat base plus a guest VA, and UXTW is what bounds that
+// VA to the 4 GiB window (issue #119). Rn == 31 means SP, so never call this with Rn == ZR.
+//
+// Unlike the UXTW in `ldst_reg` this one is NOT free: an A76 ALU op carrying an extend is 2 cycles where
+// the shifted form with shift 0 is 1, and the two call sites are the whole of a64's measured 0.8-1.8%
+// regression (the addressing mode alone measures -0.03%; see
+// docs/history/2026-08-02-base-narrowing-as-landed.md). The recovery is to narrow inside `mem_addr`
+// (`sf = 0`) so both callers can go back to the plain shifted add; not attempted with #119.
+
 static void add_uxtw(Asm* a, int Rd, int Rn, int Rm) {
-    e32(a, (1u << 31) | (0x0Bu << 24) | (1u << 21) | ((uint32_t)Rm << 16) | (0x2u << 13) /* option = UXTW */
+    e32(a, (1u << 31) | (0x0Bu << 24) | (1u << 21) | ((uint32_t)Rm << 16) | (0x2u << 13) // option = UXTW
                | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* AND/ORR/EOR/ANDS (shifted register): opc 0=AND 1=ORR 2=EOR 3=ANDS. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// AND/ORR/EOR/ANDS (shifted register): opc 0=AND 1=ORR 2=EOR 3=ANDS.
+
 static void logic_reg(Asm* a, int sf, int opc, int Rd, int Rn, int Rm) {
     e32(a, ((uint32_t)sf << 31) | ((uint32_t)opc << 29) | (0x0Au << 24) | ((uint32_t)Rm << 16) | ((uint32_t)Rn << 5)
                | (uint32_t)Rd);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void mov_rr(Asm* a, int sf, int Rd, int Rm) {
     if (Rd != Rm)
-        logic_reg(a, sf, 1, Rd, ZR, Rm); /* orr Rd, xzr, Rm */
+        logic_reg(a, sf, 1, Rd, ZR, Rm); // orr Rd, xzr, Rm
 }
-/* SBFM/BFM/UBFM: opc 0=SBFM 1=BFM 2=UBFM. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// SBFM/BFM/UBFM: opc 0=SBFM 1=BFM 2=UBFM.
+
 static void bfm(Asm* a, int opc, int Rd, int Rn, int immr, int imms) {
     e32(a, (1u << 31) | ((uint32_t)opc << 29) | (0x26u << 23) | (1u << 22) | ((uint32_t)immr << 16)
                | ((uint32_t)imms << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* MADD/MSUB: Rd = Ra ± Rn*Rm (sub=1 selects MSUB). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// MADD/MSUB: Rd = Ra ± Rn*Rm (sub=1 selects MSUB).
+
 static void madd(Asm* a, int sf, int Rd, int Rn, int Rm, int Ra, int sub) {
     e32(a, ((uint32_t)sf << 31) | (0x1Bu << 24) | ((uint32_t)Rm << 16) | ((uint32_t)sub << 15) | ((uint32_t)Ra << 10)
                | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* UDIV/SDIV. Both return 0 for a zero divisor — the interpreter's guard, free. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// UDIV/SDIV. Both return 0 for a zero divisor — the interpreter's guard, free.
+
 static void divr(Asm* a, int sf, int Rd, int Rn, int Rm, int sgn) {
     e32(a, ((uint32_t)sf << 31) | (0xD6u << 21) | ((uint32_t)Rm << 16) | (1u << 11) | ((uint32_t)sgn << 10)
                | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* LSLV/LSRV/ASRV: op2 0=LSL 1=LSR 2=ASR. Counts mask to 63 (X form), matching
- * the interpreter's `count & 63`. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// LSLV/LSRV/ASRV: op2 0=LSL 1=LSR 2=ASR. Counts mask to 63 (X form), matching the interpreter's
+// `count & 63`.
+
 static void shiftv(Asm* a, int sf, int Rd, int Rn, int Rm, int op2) {
     e32(a, ((uint32_t)sf << 31) | (0xD6u << 21) | ((uint32_t)Rm << 16) | (0x2u << 12) | ((uint32_t)op2 << 10)
                | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* CSEL (op2 0) / CSINC (op2 1). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// CSEL (op2 0) / CSINC (op2 1).
+
 static void csel(Asm* a, int sf, int Rd, int Rn, int Rm, int cond, int op2) {
     e32(a, ((uint32_t)sf << 31) | (0xD4u << 21) | ((uint32_t)Rm << 16) | ((uint32_t)cond << 12) | ((uint32_t)op2 << 10)
                | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void cset(Asm* a, int Rd, int cond) {
-    csel(a, 1, Rd, ZR, ZR, cond ^ 1, 1); /* csinc Rd, xzr, xzr, !cond */
+    csel(a, 1, Rd, ZR, ZR, cond ^ 1, 1); // csinc Rd, xzr, xzr, !cond
 }
-/* Shifts / extends by constant, all through the bitfield forms. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Shifts / extends by constant, all through the bitfield forms.
+
 static void lsl_imm(Asm* a, int Rd, int Rn, unsigned s) {
     bfm(a, 2, Rd, Rn, (int)((64 - s) & 63), (int)(63 - s));
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void lsr_imm(Asm* a, int Rd, int Rn, unsigned s) {
     bfm(a, 2, Rd, Rn, (int)s, 63);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void asr_imm(Asm* a, int Rd, int Rn, unsigned s) {
     bfm(a, 0, Rd, Rn, (int)s, 63);
 }
-static void ubfx_w(Asm* a, int Rd, int Rn, unsigned bits) { /* zero-extend from `bits` */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Zero-extend from `bits`.
+
+static void ubfx_w(Asm* a, int Rd, int Rn, unsigned bits) {
     bfm(a, 2, Rd, Rn, 0, (int)bits - 1);
 }
-static void sbfx_w(Asm* a, int Rd, int Rn, unsigned bits) { /* sign-extend from `bits` */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Sign-extend from `bits`.
+
+static void sbfx_w(Asm* a, int Rd, int Rn, unsigned bits) {
     bfm(a, 0, Rd, Rn, 0, (int)bits - 1);
 }
 
-/* ---- Branches ------------------------------------------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ---- Branches ----
+
 static uint32_t enc_b(int32_t words) {
     return 0x14000000u | ((uint32_t)words & 0x03ffffffu);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint32_t enc_bl(int32_t words) {
     return 0x94000000u | ((uint32_t)words & 0x03ffffffu);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint32_t enc_bcond(int32_t words, int cond) {
     return 0x54000000u | (((uint32_t)words & 0x7ffffu) << 5) | (uint32_t)cond;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint32_t enc_cbz(int sf, int nz, int Rt, int32_t words) {
     return ((uint32_t)sf << 31) | (nz ? 0x35000000u : 0x34000000u) | (((uint32_t)words & 0x7ffffu) << 5) | (uint32_t)Rt;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void blr(Asm* a, int Rn) {
     e32(a, 0xD63F0000u | ((uint32_t)Rn << 5));
 }
-/* Emit a placeholder word for a short forward branch; patch_* fills it in once
- * the target offset is known. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Placeholder word for a short forward branch; patch_* fills it in once the target offset is known.
+
 static size_t hole(Asm* a) {
     size_t at = a->len;
     e32(a, 0);
     return at;
 }
-/* Both fill a `hole()` with a short forward branch. The 19-bit displacement is
- * range-checked even though every current site jumps a handful of instructions:
- * a masked overflow would branch to the wrong place silently. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Displacement back to a `hole()`. Range-checked even though every current site jumps a handful of
+// instructions: a masked overflow would branch to the wrong place silently.
+
 static int64_t hole_words(Asm* a, size_t at) {
     int64_t words = ((int64_t)a->len - (int64_t)at) / 4;
     if (words < -(int64_t)(1 << 18) || words >= (int64_t)(1 << 18))
         a->range_err = 1;
     return words;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void patch_bcond(Asm* a, size_t at, int cond) {
     patch32(a, at, enc_bcond((int32_t)hole_words(a, at), cond));
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void patch_cbz(Asm* a, size_t at, int sf, int nz, int Rt) {
     patch32(a, at, enc_cbz(sf, nz, Rt, (int32_t)hole_words(a, at)));
 }
 
-/* ---- Load / store --------------------------------------------------------- */
-/* Scaled unsigned-offset form [Rn, #imm12*size]; Rn == 31 means SP. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ---- Load / store ----
+// Scaled unsigned-offset form [Rn, #imm12*size]; Rn == 31 means SP.
+
 static void ldst_uimm(Asm* a, int size, int V, int opc, int Rt, int Rn, uint32_t scaled) {
     e32(a, ((uint32_t)size << 30) | (0x7u << 27) | ((uint32_t)V << 26) | (1u << 24) | ((uint32_t)opc << 22)
                | ((scaled & 0xfffu) << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rt);
 }
-/* Register-offset form [Rn, Wm, UXTW #0]. UXTW rather than LSL costs nothing —
- * same instruction, same four bytes, same latency — and zero-extends the 32-bit
- * Wm, which is what keeps a guest-chosen offset inside the 4 GiB window
- * (issue #119). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Register-offset form [Rn, Wm, UXTW #0] (option = 0x2). UXTW rather than LSL costs nothing — same
+// instruction, same latency — and zero-extends the 32-bit Wm, which keeps a guest-chosen offset inside the
+// 4 GiB window (issue #119).
+
 static void ldst_reg(Asm* a, int size, int V, int opc, int Rt, int Rn, int Rm) {
     e32(a, ((uint32_t)size << 30) | (0x7u << 27) | ((uint32_t)V << 26) | ((uint32_t)opc << 22) | (1u << 21)
-               | ((uint32_t)Rm << 16) | (0x2u << 13) /* option = UXTW */ | (0x2u << 10) | ((uint32_t)Rn << 5)
-               | (uint32_t)Rt);
+               | ((uint32_t)Rm << 16) | (0x2u << 13) | (0x2u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rt);
 }
-/* Post-index form [Rn], #imm9 (memset's store loop). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Post-index form [Rn], #imm9 (memset's store loop).
+
 static void ldst_post(Asm* a, int size, int V, int opc, int Rt, int Rn, int imm9) {
     e32(a, ((uint32_t)size << 30) | (0x7u << 27) | ((uint32_t)V << 26) | ((uint32_t)opc << 22)
                | (((uint32_t)imm9 & 0x1ffu) << 12) | (1u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rt);
 }
-/* LDP/STP (SIMD&FP), signed-offset form, 128-bit (opc=10, offset scaled by 16).
- * The only paired form this backend emits: the flat-memory traffic it fuses is
- * all `ldr q` / `str q`. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// LDP/STP (SIMD&FP), signed-offset form, 128-bit (opc=10, offset scaled by 16). The only paired form
+// emitted: the flat-memory traffic it fuses is all `ldr q` / `str q`.
+
 static void ldstp_q(Asm* a, int L, int Rt, int Rt2, int Rn, int imm7) {
-    e32(a, (2u << 30) | (0x5u << 27) | (1u << 26) | (2u << 23) | ((uint32_t)L << 22)
-               | (((uint32_t)imm7 & 0x7fu) << 15) | ((uint32_t)Rt2 << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rt);
+    e32(a, (2u << 30) | (0x5u << 27) | (1u << 26) | (2u << 23) | ((uint32_t)L << 22) | (((uint32_t)imm7 & 0x7fu) << 15)
+               | ((uint32_t)Rt2 << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rt);
 }
-/* PC-relative literal load: opc 0=32-bit 1=64-bit 2=128-bit(V=1). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// PC-relative literal load: opc 0=32-bit 1=64-bit 2=128-bit(V=1).
+
 static uint32_t enc_ldr_lit(int opc, int V, int Rt, int32_t words) {
     return ((uint32_t)opc << 30) | (0x3u << 27) | ((uint32_t)V << 26) | (((uint32_t)words & 0x7ffffu) << 5)
            | (uint32_t)Rt;
 }
 
-/* Frame accesses are always [sp, #off] with off a multiple of the access size
- * and well inside the scaled imm12 range (the frame is under 3 KiB). */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Frame accesses are always [sp, #off] with off a multiple of the access size and well inside the scaled
+// imm12 range (the frame is under 3 KiB).
+
 static void ldr_x_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 3, 0, 1, Rt, 31, (uint32_t)off / 8);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void str_x_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 3, 0, 0, Rt, 31, (uint32_t)off / 8);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void ldr_q_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 0, 1, 3, Rt, 31, (uint32_t)off / 16);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void str_q_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 0, 1, 2, Rt, 31, (uint32_t)off / 16);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void ldr_d_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 3, 1, 1, Rt, 31, (uint32_t)off / 8);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void str_d_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 3, 1, 0, Rt, 31, (uint32_t)off / 8);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void ldr_s_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 2, 1, 1, Rt, 31, (uint32_t)off / 4);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void str_s_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 2, 1, 0, Rt, 31, (uint32_t)off / 4);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void ldr_w_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 2, 0, 1, Rt, 31, (uint32_t)off / 4);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void str_w_sp(Asm* a, int Rt, int32_t off) {
     ldst_uimm(a, 2, 0, 0, Rt, 31, (uint32_t)off / 4);
 }
 
-/* ---- Scalar FP ------------------------------------------------------------ */
-/* type: 0 = single, 1 = double. */
+// ---- Scalar FP ----
+// type: 0 = single, 1 = double.
 #define FP_S 0
 #define FP_D 1
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void fp2(Asm* a, int type, int opcode, int Rd, int Rn, int Rm) {
     e32(a, (0x1Eu << 24) | ((uint32_t)type << 22) | (1u << 21) | ((uint32_t)Rm << 16) | ((uint32_t)opcode << 12)
                | (0x2u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void fp1(Asm* a, int type, int opcode, int Rd, int Rn) {
     e32(a, (0x1Eu << 24) | ((uint32_t)type << 22) | (1u << 21) | ((uint32_t)opcode << 15) | (0x10u << 10)
                | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void fcmp_rr(Asm* a, int type, int Rn, int Rm) {
     e32(a, (0x1Eu << 24) | ((uint32_t)type << 22) | (1u << 21) | ((uint32_t)Rm << 16) | (0x8u << 10)
                | ((uint32_t)Rn << 5));
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void fcsel(Asm* a, int type, int Rd, int Rn, int Rm, int cond) {
     e32(a, (0x1Eu << 24) | ((uint32_t)type << 22) | (1u << 21) | ((uint32_t)Rm << 16) | ((uint32_t)cond << 12)
                | (0x3u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void fpint(Asm* a, int sf, int type, int rmode, int opcode, int Rd, int Rn) {
     e32(a, ((uint32_t)sf << 31) | (0x1Eu << 24) | ((uint32_t)type << 22) | (1u << 21) | ((uint32_t)rmode << 19)
                | ((uint32_t)opcode << 16) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
@@ -409,8 +537,8 @@ static void fpint(Asm* a, int sf, int type, int rmode, int opcode, int Rd, int R
 #define FP1_FABS 0x01
 #define FP1_FNEG 0x02
 #define FP1_FSQRT 0x03
-#define FP1_FCVT_S 0x04 /* narrow to single (source type selects the width) */
-#define FP1_FCVT_D 0x05 /* widen to double */
+#define FP1_FCVT_S 0x04 // narrow to single (source type selects the width)
+#define FP1_FCVT_D 0x05 // widen to double
 #define FP1_FRINTN 0x08
 #define FP1_FRINTP 0x09
 #define FP1_FRINTM 0x0A
@@ -420,309 +548,381 @@ static void fpint(Asm* a, int sf, int type, int rmode, int opcode, int Rd, int R
 #define FP2_FDIV 0x1
 #define FP2_FADD 0x2
 #define FP2_FSUB 0x3
-/* fmov Dd, Xn / fmov Xd, Dn (raw bit moves between the two register files). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// fmov Dd, Xn / fmov Xd, Dn and the single-precision pair: raw bit moves between the two register files.
+
 static void fmov_x_to_d(Asm* a, int Rd, int Rn) {
     fpint(a, 1, FP_D, 0, 7, Rd, Rn);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void fmov_d_to_x(Asm* a, int Rd, int Rn) {
     fpint(a, 1, FP_D, 0, 6, Rd, Rn);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void fmov_w_to_s(Asm* a, int Rd, int Rn) {
     fpint(a, 0, FP_S, 0, 7, Rd, Rn);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void fmov_s_to_w(Asm* a, int Rd, int Rn) {
     fpint(a, 0, FP_S, 0, 6, Rd, Rn);
 }
 
-/* ---- NEON ----------------------------------------------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ---- NEON ----
+
 static void simd3(Asm* a, int Q, int U, int size, int opcode, int Rd, int Rn, int Rm) {
     e32(a, ((uint32_t)Q << 30) | ((uint32_t)U << 29) | (0x0Eu << 24) | ((uint32_t)size << 22) | (1u << 21)
                | ((uint32_t)Rm << 16) | ((uint32_t)opcode << 11) | (1u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void simd2(Asm* a, int Q, int U, int size, int opcode, int Rd, int Rn) {
     e32(a, ((uint32_t)Q << 30) | ((uint32_t)U << 29) | (0x0Eu << 24) | ((uint32_t)size << 22) | (0x10u << 17)
                | ((uint32_t)opcode << 12) | (0x2u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* INS Vd.D[dl], Vn.D[sl] — 64-bit lane copy. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// INS Vd.D[dl], Vn.D[sl] — 64-bit lane copy.
+
 static void ins_d(Asm* a, int Rd, unsigned dlane, int Rn, unsigned slane) {
     uint32_t imm5 = (dlane << 4) | 8u, imm4 = slane << 3;
     e32(a, (1u << 30) | (1u << 29) | (0x0Eu << 24) | (imm5 << 16) | (imm4 << 11) | (1u << 10) | ((uint32_t)Rn << 5)
                | (uint32_t)Rd);
 }
-/* UMOV Xd, Vn.D[lane] / UMOV Wd, Vn.S[lane]. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// UMOV Xd, Vn.D[lane] / UMOV Wd, Vn.S[lane].
+
 static void umov(Asm* a, int Q, uint32_t imm5, int Rd, int Rn) {
     e32(a, ((uint32_t)Q << 30) | (0x0Eu << 24) | (imm5 << 16) | (0x7u << 11) | (1u << 10) | ((uint32_t)Rn << 5)
                | (uint32_t)Rd);
 }
-/* Vector register move / zero, both via the logical group. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Vector register move / zero, both via the logical group.
+
 static void vmov(Asm* a, int Q, int Rd, int Rn) {
     if (Rd != Rn || !Q)
-        simd3(a, Q, 0, 2, 0x03, Rd, Rn, Rn); /* orr Vd.16b, Vn.16b, Vn.16b */
+        simd3(a, Q, 0, 2, 0x03, Rd, Rn, Rn); // orr Vd.16b, Vn.16b, Vn.16b
 }
-/* TBL Vd.16b, {Vn.16b (, Vn+1.16b if len)}, Vm.16b — arbitrary byte permute.
- * An index byte >= 16*(len+1) yields 0, which is exactly the "undef lane reads
- * as zero" rule the shuffle lowering owes the interpreter. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// TBL Vd.16b, {Vn.16b (, Vn+1.16b if len)}, Vm.16b — arbitrary byte permute. An index byte >= 16*(len+1)
+// yields 0, which is exactly the "undef lane reads as zero" rule the shuffle lowering owes the interpreter.
+
 static void vtbl(Asm* a, int len, int Rd, int Rn, int Rm) {
     e32(a, 0x4E000000u | ((uint32_t)Rm << 16) | ((uint32_t)len << 13) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* AdvSIMD permute — TRN1/TRN2/ZIP1/ZIP2/UZP1/UZP2 are one encoding, picked by
- * `opcode`. Unlike TBL these need no index vector, so a shuffle they cover
- * costs one instruction and no constant. */
+
+// AdvSIMD permute — TRN1/TRN2/ZIP1/ZIP2/UZP1/UZP2 are one encoding picked by `opcode`. Unlike TBL these need
+// no index vector, so a shuffle they cover costs one instruction and no constant.
 #define PERM_UZP1 1
 #define PERM_TRN1 2
 #define PERM_ZIP1 3
 #define PERM_UZP2 5
 #define PERM_TRN2 6
 #define PERM_ZIP2 7
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vperm(Asm* a, int Q, int size, int opcode, int Rd, int Rn, int Rm) {
     e32(a, ((uint32_t)Q << 30) | (0x0Eu << 24) | ((uint32_t)size << 22) | ((uint32_t)Rm << 16)
                | ((uint32_t)opcode << 12) | (2u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* REV64/REV32/REV16: reverse the lanes inside each 8/4/2-byte group. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// REV64/REV32/REV16: reverse the lanes inside each 8/4/2-byte group.
+
 static void vrev(Asm* a, int Q, int size, int U, int opc, int Rd, int Rn) {
     e32(a, ((uint32_t)Q << 30) | ((uint32_t)U << 29) | (0x0Eu << 24) | ((uint32_t)size << 22) | (0x10u << 17)
                | ((uint32_t)opc << 12) | (2u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
-/* DUP Vd.<T>, Vn.<T>[lane] — a broadcast shuffle. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// DUP Vd.<T>, Vn.<T>[lane] — a broadcast shuffle.
+
 static void vdupe(Asm* a, int Q, int imm5, int Rd, int Rn) {
-    e32(a, ((uint32_t)Q << 30) | (0x0Eu << 24) | ((uint32_t)imm5 << 16) | (1u << 10) | ((uint32_t)Rn << 5)
-               | (uint32_t)Rd);
+    e32(a,
+        ((uint32_t)Q << 30) | (0x0Eu << 24) | ((uint32_t)imm5 << 16) | (1u << 10) | ((uint32_t)Rn << 5) | (uint32_t)Rd);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vzero(Asm* a, int Rd) {
-    simd3(a, 1, 1, 0, 0x03, Rd, Rd, Rd); /* eor Vd.16b, Vd.16b, Vd.16b */
+    simd3(a, 1, 1, 0, 0x03, Rd, Rd, Rd); // eor Vd.16b, Vd.16b, Vd.16b
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vnot(Asm* a, int Q, int Rd, int Rn) {
-    simd2(a, Q, 1, 0, 0x05, Rd, Rn); /* not Vd.16b, Vn.16b */
+    simd2(a, Q, 1, 0, 0x05, Rd, Rn); // not Vd.16b, Vn.16b
 }
-/* Packed float arithmetic. `dbl` selects 2D/2S-vs-4S lane width, `Q` the width. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Packed float arithmetic. `dbl` selects 2D/2S-vs-4S lane width, `Q` the width.
+
 static void vfadd(Asm* a, int Q, int dbl, int Rd, int Rn, int Rm) {
     simd3(a, Q, 0, dbl, 0x1A, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vfsub(Asm* a, int Q, int dbl, int Rd, int Rn, int Rm) {
     simd3(a, Q, 0, 2 | dbl, 0x1A, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vfmul(Asm* a, int Q, int dbl, int Rd, int Rn, int Rm) {
     simd3(a, Q, 1, dbl, 0x1B, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vfdiv(Asm* a, int Q, int dbl, int Rd, int Rn, int Rm) {
     simd3(a, Q, 1, dbl, 0x1F, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vfcmeq(Asm* a, int Q, int dbl, int Rd, int Rn, int Rm) {
     simd3(a, Q, 0, dbl, 0x1C, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vfcmge(Asm* a, int Q, int dbl, int Rd, int Rn, int Rm) {
     simd3(a, Q, 1, dbl, 0x1C, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vfcmgt(Asm* a, int Q, int dbl, int Rd, int Rn, int Rm) {
     simd3(a, Q, 1, 2 | dbl, 0x1C, Rd, Rn, Rm);
 }
-/* BSL Vd, Vn, Vm : Vd = (Vd & Vn) | (~Vd & Vm) — Vd carries the mask in. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// BSL Vd, Vn, Vm : Vd = (Vd & Vn) | (~Vd & Vm) — Vd carries the mask in.
+
 static void vbsl(Asm* a, int Q, int Rd, int Rn, int Rm) {
     simd3(a, Q, 1, 1, 0x03, Rd, Rn, Rm);
 }
-/* BIT Vd, Vn, Vm : Vd = Vm ? Vn : Vd — the blend whose *destination* is the
- * false operand, so a select into one of its own operands needs no copy. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// BIT Vd, Vn, Vm : Vd = Vm ? Vn : Vd — the blend whose *destination* is the false operand, so a select into
+// one of its own operands needs no copy.
+
 static void vbit(Asm* a, int Q, int Rd, int Rn, int Rm) {
     simd3(a, Q, 1, 2, 0x03, Rd, Rn, Rm);
 }
-/* BIF Vd, Vn, Vm : Vd = Vm ? Vd : Vn — the same, for the true operand. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// BIF Vd, Vn, Vm : Vd = Vm ? Vd : Vn — the same, for the true operand.
+
 static void vbif(Asm* a, int Q, int Rd, int Rn, int Rm) {
     simd3(a, Q, 1, 3, 0x03, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vand(Asm* a, int Q, int Rd, int Rn, int Rm) {
     simd3(a, Q, 0, 0, 0x03, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vorr(Asm* a, int Q, int Rd, int Rn, int Rm) {
     simd3(a, Q, 0, 2, 0x03, Rd, Rn, Rm);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void veor(Asm* a, int Q, int Rd, int Rn, int Rm) {
     simd3(a, Q, 1, 0, 0x03, Rd, Rn, Rm);
 }
 
-/* ======================================================================== */
-/* Register role tables + frame layout                                        */
-/* ======================================================================== */
-#define HB 28        /* x28 flat-memory base */
-#define S0G 16       /* x16 scratch (values) */
-#define S1G 17       /* x17 scratch (values) */
-#define S2G 14       /* x14 scratch (addresses) */
-#define S3G 15       /* x15 scratch (addresses / counts) */
-#define S0X 16       /* v16 scratch */
-#define S1X 17       /* v17 scratch */
-#define VC0 18       /* v18 compare-combine scratch */
+// ============================ Register role tables + frame layout ============================
+
+#define HB 28  // x28 flat-memory base
+#define S0G 16 // x16 scratch (values)
+#define S1G 17 // x17 scratch (values)
+#define S2G 14 // x14 scratch (addresses)
+#define S3G 15 // x15 scratch (addresses / counts)
+#define S0X 16 // v16 scratch
+#define S1X 17 // v17 scratch
+#define VC0 18 // v18 compare-combine scratch
 _Static_assert(S1X == S0X + 1, "a two-register TBL table must name consecutive registers");
-#define VC1 19       /* v19 compare-combine scratch */
-#define KREG_BASE 20 /* v20.. hold the prologue constant cache */
-#define KREG_MAX 12  /* v20..v31 — everything above VC1 is free here */
-#define IKREG_BASE 19 /* x19.. hold the integer half of that cache */
-#define IKREG_MAX 8   /* x19..x26 — x27 is the flat pointer, x28 the base */
-#define FPTR 27       /* x27 holds HB + a flat index, so runs of accesses off
-                       * one address fold into [x27, #imm] (see Ctx::fptr).
-                       * Callee-saved, so a call needs no extra spill of it. */
+#define VC1 19        // v19 compare-combine scratch
+#define KREG_BASE 20  // v20.. hold the prologue constant cache
+#define KREG_MAX 12   // v20..v31 — everything above VC1 is free here
+#define IKREG_BASE 19 // x19.. hold the integer half of that cache
+#define IKREG_MAX 8   // x19..x26 — x27 is the flat pointer, x28 the base
+// x27 holds HB + a flat index, so runs of accesses off one address fold into [x27, #imm] (see Ctx::fptr).
+// Callee-saved, so a call needs no extra spill of it.
+#define FPTR 27
 #define NINT EIR_INT_BUDGET
 #define NVEC EIR_VEC_BUDGET
 
-/* Frame layout (offsets from sp after the prologue sub). sp stays 16-aligned
- * for the whole function, so every 16-byte area is naturally aligned. */
+// Frame layout (offsets from sp after the prologue sub). sp stays 16-aligned for the whole function, so
+// every 16-byte area is naturally aligned.
 #define PHI_OFF 0
 #define PHI_BYTES (32 * 16)
-#define CSAVE_INT_OFF (PHI_OFF + PHI_BYTES)         /* 14 * 8: INT save by EIR index */
-#define CSAVE_VEC_OFF (CSAVE_INT_OFF + NINT * 8)    /* 12 * 16: full 128-bit save */
-#define ALLOCA_SAVE_OFF (CSAVE_VEC_OFF + NVEC * 16) /* one qword: saved g_alloca_sp */
-#define IKSAVE_OFF (ALLOCA_SAVE_OFF + 8)                 /* x19..x27 are callee-saved */
-#define FPTR_SAVE_OFF (IKSAVE_OFF + IKREG_MAX * 8)       /* x27, saved unconditionally */
-#define LR_SAVE_OFF (IKSAVE_OFF + (IKREG_MAX + 2) * 8)   /* one qword: saved x30 (+2 pads to 16) */
-#define VTMP0_OFF (LR_SAVE_OFF + 8)                 /* 16 bytes vector scratch A */
-#define VTMP1_OFF (VTMP0_OFF + 16)                  /* 16 bytes vector scratch B */
-#define VTMP2_OFF (VTMP1_OFF + 16)                  /* 16 bytes vector result scratch */
-#define SPILL_OFF (VTMP2_OFF + 16)                  /* 128 slots * 16 bytes */
+#define CSAVE_INT_OFF (PHI_OFF + PHI_BYTES)            // 14 * 8: INT save by EIR index
+#define CSAVE_VEC_OFF (CSAVE_INT_OFF + NINT * 8)       // 12 * 16: full 128-bit save
+#define ALLOCA_SAVE_OFF (CSAVE_VEC_OFF + NVEC * 16)    // one qword: saved g_alloca_sp
+#define IKSAVE_OFF (ALLOCA_SAVE_OFF + 8)               // x19..x27 are callee-saved
+#define FPTR_SAVE_OFF (IKSAVE_OFF + IKREG_MAX * 8)     // x27, saved unconditionally
+#define LR_SAVE_OFF (IKSAVE_OFF + (IKREG_MAX + 2) * 8) // one qword: saved x30 (+2 pads to 16)
+#define VTMP0_OFF (LR_SAVE_OFF + 8)                    // 16 bytes vector scratch A
+#define VTMP1_OFF (VTMP0_OFF + 16)                     // 16 bytes vector scratch B
+#define VTMP2_OFF (VTMP1_OFF + 16)                     // 16 bytes vector result scratch
+#define SPILL_OFF (VTMP2_OFF + 16)                     // 128 slots * 16 bytes
 #define FRAME_BYTES (SPILL_OFF + EIR_SPILL_SLOTS_MAX * 16)
 
-/* The prologue/epilogue adjust sp with the unshifted imm12 form, and sp must
- * stay 16-aligned for the whole function. Both are properties of the constants
- * above, so pin them here rather than discovering a silently wrong frame if a
- * slot count grows later. */
+// The prologue/epilogue adjust sp with the unshifted imm12 form and sp must stay 16-aligned throughout.
+// Both are properties of the constants above, so pin them here rather than discovering a silently wrong
+// frame if a slot count grows later.
 _Static_assert(FRAME_BYTES <= 4095, "EIR a64 frame no longer fits the imm12 sp adjustment");
 _Static_assert(FRAME_BYTES % 16 == 0, "EIR a64 frame must keep sp 16-byte aligned");
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static int32_t int_save_off(unsigned idx) {
     return (int32_t)(CSAVE_INT_OFF + idx * 8);
 }
 
-/* ======================================================================== */
-/* Compiler state                                                             */
-/* ======================================================================== */
-#define BR_UNCOND 16 /* Fixup.kind for an unconditional branch */
+// ======================================= Compiler state =======================================
+
+#define BR_UNCOND 16 // Fixup.kind for an unconditional branch
 
 typedef struct {
-    int kind;     /* BR_UNCOND, or a CC_* condition code */
-    size_t at;    /* offset of the branch instruction to patch */
-    uint32_t blk; /* target block index (or RET_TARGET) */
+    int kind;     // BR_UNCOND, or a CC_* condition code
+    size_t at;    // offset of the branch instruction to patch
+    uint32_t blk; // target block index (or RET_TARGET)
 } Fixup;
 #define RET_TARGET 0xffffffffu
 
 typedef struct {
-    size_t at;     /* offset of the bl instruction */
-    uint32_t func; /* target function index */
+    size_t at;     // offset of the bl instruction
+    uint32_t func; // target function index
 } CallFixup;
 
-/* One caller -> callee edge of the module's call graph, collected by the graph
- * pre-pass and consumed by compute_clobbers. */
+// One caller -> callee edge of the module's call graph, collected by the graph pre-pass and consumed by
+// compute_clobbers.
 typedef struct {
     uint32_t from, to;
 } CallEdge;
 
 typedef struct {
-    size_t at;    /* offset of the ldr-literal instruction */
-    int opc;      /* literal width selector */
-    int rt;       /* destination register */
-    uint32_t idx; /* constant-pool entry index */
+    size_t at;    // offset of the ldr-literal instruction
+    int opc;      // literal width selector
+    int rt;       // destination register
+    uint32_t idx; // constant-pool entry index
 } PoolFixup;
 
-/* One (constant, block) tally from the scan pass — see "Prologue constant cache". */
+// One (constant, block) tally from the scan pass — see "Prologue constant cache".
 typedef struct {
     JV128 v;
     uint32_t blk;
     uint32_t uses;
-    int kind; /* 0 = pooled FP/vector constant, 1 = integer constant in a GPR */
+    int kind; // 0 = pooled FP/vector constant, 1 = integer constant in a GPR
 } KUse;
 
 typedef struct {
     const EirModule* m;
     Asm a;
-    unsigned base_idx; /* EIR INT register index of the pinned mem base */
+    unsigned base_idx; // EIR INT register index of the pinned mem base
 
-    /* Per-function state (reset for each function being compiled). */
+    // Per-function state (reset for each function being compiled).
     uint32_t nblk;
-    uint32_t (*bstart)[3]; /* per-block stream offsets */
-    size_t* blk_code;      /* per-block code offset (filled during emit) */
+    uint32_t (*bstart)[3]; // per-block stream offsets
+    size_t* blk_code;      // per-block code offset (filled during emit)
     Fixup* fx;
     size_t nfx, capfx;
     size_t epilogue_at;
     int has_alloca;
-    unsigned nreload; /* highest RELOADed spill slot + 1 (0 = never reloads) */
+    unsigned nreload; // highest RELOADed spill slot + 1 (0 = never reloads)
     unsigned cur_int_regs, cur_vec_regs;
 
-    /* Prologue constant cache, rebuilt per function. `scanning` marks the tally
-     * pass, whose code is discarded. */
+    // Prologue constant cache, rebuilt per function. `scanning` marks the tally pass, whose code is
+    // discarded.
     int scanning;
-    uint32_t cur_blk; /* block currently being emitted */
+    uint32_t cur_blk; // block currently being emitted
 
-    /* Compare-into-consumer fusion. A scalar ICMP/FCMP leaves NZCV holding the
-     * comparison it just turned into a 0/1 boolean, so a select or br_cond that
-     * reads that boolean can test NZCV directly instead of rebuilding it. Valid
-     * only for the immediately next op in the same block: `nzcv_reg` is the EIR
-     * INT register the boolean landed in, `nzcv_cc` the code that reproduces it,
-     * and lower_one clears the pair on every op it emits. */
+    // Compare-into-consumer fusion. A scalar ICMP/FCMP leaves NZCV holding the comparison it just turned
+    // into a 0/1 boolean, so a select or br_cond reading that boolean can test NZCV directly instead of
+    // rebuilding it. Valid only for the immediately next op in the same block: `nzcv_reg` is the EIR INT
+    // register the boolean landed in, `nzcv_cc` the code that reproduces it, and lower_one clears the pair
+    // on every op it emits.
     int nzcv_reg, nzcv_cc;
 
-    /* Last GEP lowered in this block, for redundant-address elimination. The
-     * oidos inner loop takes three addresses off the same `base + i*stride +
-     * phase` sum and differs only in the constant tail, so the second and third
-     * are one `add imm` off the first instead of a fresh sum each. Valid while
-     * every register it names is unwritten — int_result_reg invalidates, block
-     * starts and calls clear. */
+    // Last GEP lowered in this block, for redundant-address elimination. The oidos inner loop takes three
+    // addresses off the same `base + i*stride + phase` sum and differs only in the constant tail, so the
+    // second and third are one `add imm` off the first instead of a fresh sum each. Valid while every
+    // register it names is unwritten — int_result_reg invalidates, block starts and calls clear.
     struct {
         int live;
-        unsigned nk, key[4]; /* the non-immediate operand registers, in order */
-        int64_t imm;         /* the constant tail already folded into `dst` */
-        unsigned dst;        /* EIR INT register holding sum(key) + imm */
+        unsigned nk, key[4]; // the non-immediate operand registers, in order
+        int64_t imm;         // the constant tail already folded into `dst`
+        unsigned dst;        // EIR INT register holding sum(key) + imm
     } gep;
 
-    /* Flat-pointer aliasing. FPTR holds a real 64-bit address, and `foff[i]`
-     * records that EIR INT register i addresses `FPTR + off` — i.e. that
-     * `HB + x<i> == FPTR + off`. Every access off such a register is then
-     * [x27, #off+disp] and costs no address arithmetic at all, which is what
-     * lets a run of accesses down one array share a single pointer.
-     *
-     * The relation is established when the pointer is formed and propagated
-     * along the GEP chain above: a cache hit computes `from + delta`, so its
-     * result aliases the pointer at `foff[from] + delta`. Tracking the
-     * relation per register rather than matching the GEP's operand key is what
-     * makes it survive the EIR register allocator reusing one of those
-     * operands, which it does inside every loop this targets. */
+    // Flat-pointer aliasing. FPTR holds a real 64-bit address, and `foff[i]` records that EIR INT register
+    // i addresses `FPTR + off` — i.e. that `HB + x<i> == FPTR + off`. Every access off such a register is
+    // then [x27, #off+disp] and costs no address arithmetic at all, which is what lets a run of accesses
+    // down one array share a single pointer.
+    //
+    // The relation is established when the pointer is formed and propagated along the GEP chain above: a
+    // cache hit computes `from + delta`, so its result aliases the pointer at `foff[from] + delta`.
+    // Tracking it per register rather than matching the GEP's operand key is what makes it survive the EIR
+    // register allocator reusing one of those operands, which it does inside every loop this targets.
     struct {
         int live;
         int64_t off;
     } foff[16];
-    size_t blk_start_len; /* code offset the current block began at */
+    size_t blk_start_len; // code offset the current block began at
 
-    /* The 128-bit access emitted last, for LDP/STP fusion. `end` is the code
-     * length right after it, so `end == a.len` is the whole "nothing has been
-     * emitted since" test. */
+    // The 128-bit access emitted last, for LDP/STP fusion. `end` is the code length right after it, so
+    // `end == a.len` is the whole "nothing has been emitted since" test.
     struct {
         int live;
         size_t end;
         int L, rt, rn;
         int64_t off;
     } lastq;
-    uint32_t* bdepth; /* per-block loop-nesting depth (filled by the scan pass) */
-    uint32_t* bcalls; /* per-block call count (filled by the scan pass) */
+    uint32_t* bdepth; // per-block loop-nesting depth (filled by the scan pass)
+    uint32_t* bcalls; // per-block call count (filled by the scan pass)
     KUse* kuse;
     size_t nkuse, capkuse;
-    JV128 kval[KREG_MAX]; /* resident values; kval[i] lives in v(KREG_BASE + i) */
+    JV128 kval[KREG_MAX]; // resident values; kval[i] lives in v(KREG_BASE + i)
     int nkval;
-    uint64_t ikval[IKREG_MAX]; /* resident integers; ikval[i] lives in x(IKREG_BASE + i) */
+    uint64_t ikval[IKREG_MAX]; // resident integers; ikval[i] lives in x(IKREG_BASE + i)
     int nikval;
 
-    /* Module-wide state. */
+    // Module-wide state.
     size_t* func_code;
     CallFixup* cfx;
     size_t ncfx, capcfx;
 
-    /* Call graph and the transitive clobber counts derived from it. Both are
-     * module-wide and are complete before the first function is really
-     * compiled — see the pre-pass in eir_jit_compile_module. */
+    // Call graph and the transitive clobber counts derived from it. Both are module-wide and complete
+    // before the first function is really compiled — see the pre-pass in eir_jit_compile_module.
     CallEdge* edge;
     size_t nedge, capedge;
     uint32_t* clob_int;
     uint32_t* clob_vec;
-    uint32_t cur_func; /* function being emitted, the `from` of every edge */
-    int graphing;      /* the pre-pass: collect edges, save the full file */
+    uint32_t cur_func; // function being emitted, the `from` of every edge
+    int graphing;      // the pre-pass: collect edges, save the full file
 
-    /* Constant pool: deduplicated 16-byte entries appended after the code and
-     * reached by PC-relative literal loads, so hot loops never materialize
-     * FP/vector immediates through GPRs or the stack. */
+    // Constant pool: deduplicated 16-byte entries appended after the code and reached by PC-relative
+    // literal loads, so hot loops never materialize FP/vector immediates through GPRs or the stack.
     JV128* pool;
     size_t npool, cappool;
     PoolFixup* pfx;
@@ -733,12 +933,16 @@ typedef struct {
     int failed;
 } Ctx;
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int fail(Ctx* c, const char* msg) {
     if (c->err && c->errlen)
         snprintf(c->err, c->errlen, "%s", msg);
     c->failed = 1;
     return -1;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static void add_fixup(Ctx* c, int kind, size_t at, uint32_t blk) {
     if (c->nfx >= c->capfx) {
@@ -750,16 +954,21 @@ static void add_fixup(Ctx* c, int kind, size_t at, uint32_t blk) {
     c->fx[c->nfx].blk = blk;
     c->nfx++;
 }
-/* Every call reloads the constant cache (see emit_restore_all), so the scan pass
- * counts calls per block to price that against the loads a hoist saves. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Every call reloads the constant cache (see emit_restore_all), so the scan pass counts calls per block to
+// price that against the loads a hoist saves.
+
 static void note_call(Ctx* c) {
     if (c->scanning && c->bcalls)
         c->bcalls[c->cur_blk]++;
 }
-/* Record one call-graph edge. Only the pre-pass collects them — it is the only
- * walk that happens before compute_clobbers, so an edge found later could not
- * change an answer anyway. Duplicates are dropped, so a function calling the
- * same callee from thirty sites contributes one edge. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Record one call-graph edge. Only the pre-pass collects them — it is the only walk that happens before
+// compute_clobbers, so an edge found later could not change an answer. Duplicates are dropped, so a
+// function calling the same callee from thirty sites contributes one edge.
+
 static void add_call_edge(Ctx* c, uint32_t to) {
     if (!c->graphing)
         return;
@@ -780,6 +989,9 @@ static void add_call_edge(Ctx* c, uint32_t to) {
     c->edge[c->nedge].to = to;
     c->nedge++;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void add_call_fixup(Ctx* c, size_t at, uint32_t func) {
     if (c->ncfx >= c->capcfx) {
         c->capcfx = c->capcfx ? c->capcfx * 2 : 64;
@@ -790,6 +1002,8 @@ static void add_call_fixup(Ctx* c, size_t at, uint32_t func) {
     c->ncfx++;
     note_call(c);
 }
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint32_t pool_intern(Ctx* c, JV128 v) {
     for (size_t i = 0; i < c->npool; i++)
         if (c->pool[i].lo == v.lo && c->pool[i].hi == v.hi)
@@ -801,7 +1015,10 @@ static uint32_t pool_intern(Ctx* c, JV128 v) {
     c->pool[c->npool] = v;
     return (uint32_t)c->npool++;
 }
-/* ldr <S|D|Q>t, =constant — the literal offset is patched once the pool lands. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ldr <S|D|Q>t, =constant — the literal offset is patched once the pool lands.
+
 static void pool_ldr(Ctx* c, int opc, int rt, JV128 v) {
     uint32_t idx = pool_intern(c, v);
     if (c->npfx >= c->cappfx) {
@@ -815,12 +1032,14 @@ static void pool_ldr(Ctx* c, int opc, int rt, JV128 v) {
     c->npfx++;
     e32(&c->a, 0);
 }
-/* Emit a branch to a block (or the epilogue) with the offset patched later. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Branch to a block (or the epilogue) with the offset patched later.
+
 static void emit_branch(Ctx* c, int kind, uint32_t blk) {
-    /* Blocks are emitted in index order, so a branch to an index at or below the
-     * current one is a backedge and every block it spans is loop body. Counting
-     * the spans gives a nesting depth good enough to rank constants by how often
-     * they are actually executed (see select_const_cache). */
+    // Blocks are emitted in index order, so a branch to an index at or below the current one is a backedge
+    // and every block it spans is loop body. Counting the spans gives a nesting depth good enough to rank
+    // constants by how often they actually execute (see select_const_cache).
     if (c->scanning && blk != RET_TARGET && blk <= c->cur_blk && c->bdepth)
         for (uint32_t b = blk; b <= c->cur_blk; b++)
             c->bdepth[b]++;
@@ -828,9 +1047,11 @@ static void emit_branch(Ctx* c, int kind, uint32_t blk) {
     e32(&c->a, 0);
     add_fixup(c, kind, at, blk);
 }
-/* Conditional terminator: b.cc t / b fl, with fallthrough elision — blocks are
- * emitted in index order, so a target equal to cur+1 is the next instruction.
- * When the TRUE target falls through, the condition inverts (cc ^ 1). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Conditional terminator: b.cc t / b fl, with fallthrough elision — blocks are emitted in index order, so a
+// target equal to cur+1 is the next instruction. When the TRUE target falls through, the condition inverts.
+
 static void emit_branch_pair(Ctx* c, int cc, uint32_t t, uint32_t fl, uint32_t cur) {
     if (t == cur + 1) {
         emit_branch(c, cc ^ 1, fl);
@@ -841,11 +1062,12 @@ static void emit_branch_pair(Ctx* c, int cc, uint32_t t, uint32_t fl, uint32_t c
         emit_branch(c, BR_UNCOND, fl);
 }
 
-/* ---- Integer operand access ---------------------------------------------- */
-/* Every EIR INT register is a physical GPR here, so the only special case is the
- * pinned mem base, which reads as literal 0. It is materialized into `scratch`
- * rather than answered with XZR because several encodings read register 31 as
- * SP, not zero. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ---- Integer operand access ----
+// Every EIR INT register is a physical GPR here, so the only special case is the pinned mem base, which
+// reads as literal 0. It is materialized into `scratch` rather than answered with XZR because several
+// encodings read register 31 as SP, not zero.
+
 static int int_operand(Ctx* c, unsigned idx, int scratch) {
     if (idx == c->base_idx) {
         mov_ri(&c->a, scratch, 0);
@@ -857,23 +1079,28 @@ static int int_operand(Ctx* c, unsigned idx, int scratch) {
     }
     return (int)idx;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void load_int_reg(Ctx* c, int into, unsigned regidx) {
     int p = int_operand(c, regidx, into);
     if (p != into)
         mov_rr(&c->a, 1, into, p);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void load_int_imm(Ctx* c, int into, uint64_t imm) {
     mov_ri(&c->a, into, imm);
 }
-/* Physical GPR to compute an INT result in. Writing the pinned base is a
- * serializer bug — hard error. */
-/* Every INT result funnels through int_result_reg, so that is where the GEP
- * cache learns a register it depends on has been rewritten. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Every INT result funnels through int_result_reg, so that is where the GEP cache learns a register it
+// depends on has been rewritten.
+
 static void gep_cse_kill(Ctx* c, unsigned reg) {
-    /* Whatever `reg` aliased, it is about to hold something else. FPTR itself
-     * needs no invalidation: it holds an address, not a recipe, so the register
-     * its value was read out of may be overwritten freely — in the loops this
-     * targets it always is, one GEP later. */
+    // Whatever `reg` aliased, it is about to hold something else. FPTR itself needs no invalidation: it
+    // holds an address, not a recipe, so the register its value was read out of may be overwritten freely.
     if (reg < 16)
         c->foff[reg].live = 0;
 
@@ -889,6 +1116,10 @@ static void gep_cse_kill(Ctx* c, unsigned reg) {
             return;
         }
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Physical GPR to compute an INT result in. Writing the pinned base is a serializer bug — hard error.
+
 static int int_result_reg(Ctx* c, unsigned dst) {
     gep_cse_kill(c, dst);
     if (dst == c->base_idx) {
@@ -901,57 +1132,77 @@ static int int_result_reg(Ctx* c, unsigned dst) {
     }
     return (int)dst;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void store_int_reg(Ctx* c, unsigned idx, int from) {
     int r = int_result_reg(c, idx);
     if (c->failed)
         return;
     mov_rr(&c->a, 1, r, from);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void zext_reg(Ctx* c, int r, unsigned bits) {
     if (bits >= 64)
         return;
     ubfx_w(&c->a, r, r, bits);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void sext_reg(Ctx* c, int r, unsigned bits) {
     if (bits >= 64)
         return;
     sbfx_w(&c->a, r, r, bits);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void mask_reg(Ctx* c, int r, unsigned bits) {
     zext_reg(c, r, bits);
 }
+
 static int int_const_reg(Ctx* c, int into, uint64_t imm);
 static int int_const_page(Ctx* c, int into, uint64_t imm, unsigned* low);
-/* cmp Rn, #imm / cmp Rn, Rm, choosing the immediate form when it encodes. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// cmp Rn, #imm / cmp Rn, Rm, choosing the immediate form when it encodes.
+
 static void emit_cmp_imm(Ctx* c, int sf, int rn, uint64_t imm) {
     uint64_t v = sf ? imm : (imm & 0xffffffffu);
     if (v <= 0xfff) {
-        addsub_imm(&c->a, sf, 1, 1, ZR, rn, (uint32_t)v, 0); /* subs xzr, rn, #imm */
+        addsub_imm(&c->a, sf, 1, 1, ZR, rn, (uint32_t)v, 0); // subs xzr, rn, #imm
         return;
     }
     addsub_reg(&c->a, sf, 1, 1, ZR, rn, int_const_reg(c, S1G, imm), 0, 0);
 }
 
-/* ---- FP / vector operand access ------------------------------------------ */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ---- FP / vector operand access ----
+
 static void set_fp_const(Ctx* c, int x, uint64_t bits, int is32) {
     JV128 v = { is32 ? (bits & 0xffffffffu) : bits, 0 };
-    pool_ldr(c, is32 ? 0 : 1, x, v); /* ldr St / ldr Dt */
-}
-static void set_vec_const(Ctx* c, int x, JV128 v) {
-    pool_ldr(c, 2, x, v); /* ldr Qt */
+    pool_ldr(c, is32 ? 0 : 1, x, v); // ldr St / ldr Dt
 }
 
-/* ---- Prologue constant cache --------------------------------------------- */
-/* A pooled constant used as a read-only operand costs one `ldr` per use, every
- * iteration of whatever loop it sits in. v20..v31 have no other role in this
- * backend, so the hottest such constants are loaded once in the prologue and the
- * use sites read the resident register instead. v20..v31 are caller-saved under
- * AAPCS64, so a call destroys them and emit_restore_all rebuilds the cache;
- * select_const_cache prices those reloads before hoisting anything.
- *
- * A register's contents are fully determined by the JV128 (ldr S/D/Q all zero
- * the lanes they do not write), so one Q-width prologue load serves uses of
- * every width and values key on the JV128 alone. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+static void set_vec_const(Ctx* c, int x, JV128 v) {
+    pool_ldr(c, 2, x, v); // ldr Qt
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ---- Prologue constant cache ----
+// A pooled constant used as a read-only operand costs one `ldr` per use, every iteration of whatever loop
+// it sits in. v20..v31 have no other role here, so the hottest such constants load once in the prologue and
+// use sites read the resident register instead. They are caller-saved under AAPCS64, so a call destroys
+// them and emit_restore_all rebuilds the cache; select_const_cache prices those reloads before hoisting.
+//
+// A register's contents are fully determined by the JV128 (ldr S/D/Q all zero the lanes they do not write),
+// so one Q-width prologue load serves uses of every width and values key on the JV128 alone.
+
 static void tally_const(Ctx* c, JV128 v, int kind) {
     for (size_t i = 0; i < c->nkuse; i++)
         if (c->kuse[i].kind == kind && c->kuse[i].v.lo == v.lo && c->kuse[i].v.hi == v.hi
@@ -963,7 +1214,7 @@ static void tally_const(Ctx* c, JV128 v, int kind) {
         size_t cap = c->capkuse ? c->capkuse * 2 : 128;
         KUse* p = (KUse*)realloc(c->kuse, cap * sizeof(KUse));
         if (!p)
-            return; /* a lost tally only costs the hoist, never correctness */
+            return; // a lost tally only costs the hoist, never correctness
         c->kuse = p;
         c->capkuse = cap;
     }
@@ -973,7 +1224,10 @@ static void tally_const(Ctx* c, JV128 v, int kind) {
     c->kuse[c->nkuse].kind = kind;
     c->nkuse++;
 }
-/* Register holding `v`: the resident one when cached, else `into` after a load. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Register holding `v`: the resident one when cached, else `into` after a load.
+
 static int const_reg(Ctx* c, int into, JV128 v, int opc) {
     if (c->scanning)
         tally_const(c, v, 0);
@@ -984,14 +1238,23 @@ static int const_reg(Ctx* c, int into, JV128 v, int opc) {
     pool_ldr(c, opc, into, v);
     return into;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int fp_const_reg(Ctx* c, int into, uint64_t bits, int is32) {
     JV128 v = { is32 ? (bits & 0xffffffffu) : bits, 0 };
     return const_reg(c, into, v, is32 ? 0 : 1);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int vec_const_reg(Ctx* c, int into, JV128 v) {
     return const_reg(c, into, v, 2);
 }
-/* Instructions mov_ri needs for `imm` — the per-use cost the GPR cache saves. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Instructions mov_ri needs for `imm` — the per-use cost the GPR cache saves.
+
 static unsigned mov_imm_words(uint64_t imm) {
     unsigned nz = 0, no = 0;
     for (int i = 0; i < 4; i++) {
@@ -1002,26 +1265,24 @@ static unsigned mov_imm_words(uint64_t imm) {
     unsigned n = nz < no ? nz : no;
     return n ? n : 1;
 }
-/* The integer half of the cache. Every flat-memory VA and every large GEP
- * displacement is otherwise rebuilt with a MOVZ/MOVK pair at each use, inside
- * the loop that uses it — three such pairs sat in oidos's inner loop feeding
- * three `ldr q`. x19..x27 are callee-saved, so unlike the vector half a call
- * cannot destroy this cache and no reload is priced.
- *
- * A one-word immediate is never worth a register: materializing it costs the
- * same MOV the cache would. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// The integer half of the cache. Every flat-memory VA and every large GEP displacement is otherwise rebuilt
+// with a MOVZ/MOVK pair at each use, inside the loop that uses it — three such pairs sat in oidos's inner
+// loop feeding three `ldr q`. x19..x27 are callee-saved, so unlike the vector half a call cannot destroy
+// this cache and no reload is priced. A one-word immediate is never worth a register: materializing it
+// costs the same MOV the cache would.
+
 static int int_const_page(Ctx* c, int into, uint64_t imm, unsigned* low) {
     *low = 0;
     if (mov_imm_words(imm) < 2) {
         mov_ri(&c->a, into, imm);
         return into;
     }
-    /* Key the cache on the 4 KB page, not the exact value: every VA and
-     * displacement in the same page then shares one register and the remainder
-     * rides along in an ADD's imm12 — the shape AArch64 itself uses for
-     * ADRP/ADD. With nine registers, sharing is what decides whether the hot
-     * loop's constants win a slot at all: oidos's inner loop reads three
-     * addresses 0x10 apart, which is one page base between them. */
+    // Key the cache on the 4 KB page, not the exact value: every VA and displacement in the same page then
+    // shares one register and the remainder rides along in an ADD's imm12 — the shape AArch64 itself uses
+    // for ADRP/ADD. With nine registers, sharing is what decides whether the hot loop's constants win a
+    // slot at all: oidos's inner loop reads three addresses 0x10 apart, one page base between them.
     uint64_t page = imm & ~(uint64_t)0xfff;
     JV128 v = { page, 0 };
     if (c->scanning) {
@@ -1036,8 +1297,11 @@ static int int_const_page(Ctx* c, int into, uint64_t imm, unsigned* low) {
     mov_ri(&c->a, into, imm);
     return into;
 }
-/* The whole constant in one register — the page form when the caller has no
- * add of its own to fold the remainder into. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// The whole constant in one register — the page form when the caller has no add of its own to fold the
+// remainder into.
+
 static int int_const_reg(Ctx* c, int into, uint64_t imm) {
     unsigned low = 0;
     int r = int_const_page(c, into, imm, &low);
@@ -1046,18 +1310,22 @@ static int int_const_reg(Ctx* c, int into, uint64_t imm) {
     addsub_imm(&c->a, 1, 0, 0, into, r, low, 0);
     return into;
 }
-/* Block `b`'s loop depth as a shift: one execution of block b is worth 2^depth
- * executions of a function-entry block. Saturated so the shift stays defined. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Block `b`'s loop depth as a shift: one execution of b is worth 2^depth executions of a function-entry
+// block. Saturated so the shift stays defined.
+
 static unsigned depth_shift(const Ctx* c, uint32_t b) {
     uint32_t d = c->bdepth[b];
     return d > 20 ? 20 : d;
 }
-/* Rank the scan pass's tally and pick the residents. Every load is priced by the
- * loop depth of its block: a use inside a loop is worth 2^depth loads avoided,
- * and so is each reload a call in that block forces. A value is only hoisted
- * when what it saves beats what keeping it resident costs — one prologue load
- * plus one reload per call — which is what keeps a call-heavy function from
- * paying for a hoist it never recovers. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Rank the scan pass's tally and pick the residents. Every load is priced by the loop depth of its block: a
+// use inside a loop is worth 2^depth loads avoided, and so is each reload a call in that block forces. A
+// value is hoisted only when what it saves beats what keeping it resident costs — one prologue load plus
+// one reload per call — which keeps a call-heavy function from paying for a hoist it never recovers.
+
 static int rank_const_kind(Ctx* c, int kind, uint64_t reload_cost, JV128* out, int maxn) {
     uint64_t best[KREG_MAX > IKREG_MAX ? KREG_MAX : IKREG_MAX];
     int n = 0;
@@ -1096,28 +1364,30 @@ static int rank_const_kind(Ctx* c, int kind, uint64_t reload_cost, JV128* out, i
     }
     return n;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void select_const_cache(Ctx* c) {
-    uint64_t reload_cost = 1; /* the prologue load */
+    uint64_t reload_cost = 1; // the prologue load
     for (uint32_t b = 0; b < c->nblk; b++)
         reload_cost += (uint64_t)c->bcalls[b] << depth_shift(c, b);
     c->nkval = rank_const_kind(c, 0, reload_cost, c->kval, KREG_MAX);
-    /* The integer half survives calls, so its only cost is the prologue's
-     * save + materialize — two instructions, paid once, against the two every
-     * use would otherwise spend rebuilding the immediate. Anything used at all
-     * therefore pays for itself; the ranking is what decides which nine of the
-     * candidates get a register. */
+    // The integer half survives calls, so its only cost is the prologue's save + materialize — two
+    // instructions paid once, against the two every use would otherwise spend rebuilding the immediate.
+    // Anything used at all therefore pays for itself; the ranking decides which nine candidates get a
+    // register.
     JV128 iv[IKREG_MAX];
     c->nikval = rank_const_kind(c, 1, 0, iv, IKREG_MAX);
     for (int i = 0; i < c->nikval; i++)
         c->ikval[i] = iv[i].lo;
 }
-/* dx = mask ? ar : br, with the mask already in `m`.
- *
- * BSL/BIT/BIF are the same blend with a different register playing the mask,
- * so one of the three always writes dx in place: BSL when dx holds the mask
- * (m == dx), BIF when dx is the true operand, BIT when it is the false one.
- * Picking the matching form is what keeps a blend at two instructions instead
- * of three — worth having in a loop that runs per sample. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// dx = mask ? ar : br, with the mask already in `m`. BSL/BIT/BIF are the same blend with a different
+// register playing the mask, so one of the three always writes dx in place: BSL when dx holds the mask,
+// BIF when dx is the true operand, BIT when it is the false one. Picking the matching form keeps a blend at
+// two instructions instead of three — worth having in a loop that runs per sample.
+
 static void emit_blend(Ctx* c, int Q, int dx, int m, int ar, int br) {
     if (m == dx)
         vbsl(&c->a, Q, dx, ar, br);
@@ -1130,7 +1400,10 @@ static void emit_blend(Ctx* c, int Q, int dx, int m, int ar, int br) {
         vmov(&c->a, Q, dx, m);
     }
 }
-/* Copy VEC register `regidx`'s low 64 bits into scratch `into` (scalar use). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Copy VEC register `regidx`'s low 64 bits into scratch `into` (scalar use).
+
 static void load_vec_reg(Ctx* c, int into, unsigned regidx) {
     if (regidx >= NVEC) {
         fail(c, "EIR VEC register index exceeds the a64 backend budget");
@@ -1138,7 +1411,10 @@ static void load_vec_reg(Ctx* c, int into, unsigned regidx) {
     }
     fp1(&c->a, FP_D, FP1_FMOV, into, (int)regidx);
 }
-/* Read a v128 constant from the module pool (compile-time). */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Read a v128 constant from the module pool (compile-time).
+
 static JV128 jit_imm_v128(Ctx* c, Cur* ci) {
     uint64_t idx = cur_uleb(ci);
     JV128 r = { 0, 0 };
@@ -1150,13 +1426,19 @@ static JV128 jit_imm_v128(Ctx* c, Cur* ci) {
     memcpy(&r.hi, c->m->v128_pool + idx * 16 + 8, 8);
     return r;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void store_v128_to_frame(Ctx* c, JV128 v, int32_t off) {
     mov_ri(&c->a, S0G, v.lo);
     str_x_sp(&c->a, S0G, off);
     mov_ri(&c->a, S0G, v.hi);
     str_x_sp(&c->a, S0G, off + 8);
 }
-/* Put a full 128-bit vector operand (register or v128 pool constant) into `into`. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Put a full 128-bit vector operand (register or v128 pool constant) into `into`.
+
 static void load_vec128(Ctx* c, int into, int is_imm, unsigned regidx, JV128 imm) {
     if (is_imm) {
         set_vec_const(c, into, imm);
@@ -1169,55 +1451,66 @@ static void load_vec128(Ctx* c, int into, int is_imm, unsigned regidx, JV128 imm
     vmov(&c->a, 1, into, (int)regidx);
 }
 
-/* ======================================================================== */
-/* Save/restore of the pinned register file around calls (trimmed like x64).  */
-/* ======================================================================== */
-/* Save/restore the first `ni` INT and `nv` VEC registers of the file. Both
- * counts are prefixes because the EIR register allocator packs each class from
- * index 0 up, so "the registers a function can touch" is exactly a prefix and
- * the clobber set of a whole call subtree is the largest of them.
- *
- * A call site passes the narrowed counts (see call_save_counts); the
- * runtime-helper sites pass the caller's full file, since a native AAPCS64
- * callee is free to destroy every register this backend pins. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// =============== Save/restore of the pinned register file around calls (trimmed like x64) ===============
+// Save/restore the first `ni` INT and `nv` VEC registers of the file. Both counts are prefixes because the
+// EIR register allocator packs each class from index 0 up, so "the registers a function can touch" is
+// exactly a prefix and the clobber set of a whole call subtree is the largest of them.
+//
+// A call site passes the narrowed counts (see call_save_counts); the runtime-helper sites pass the caller's
+// full file, since a native AAPCS64 callee is free to destroy every register this backend pins.
+
 static void emit_save_n(Ctx* c, unsigned ni, unsigned nv) {
     for (unsigned i = 0; i < ni; i++)
         str_x_sp(&c->a, (int)i, int_save_off(i));
     for (unsigned i = 0; i < nv; i++)
         str_q_sp(&c->a, (int)i, (int32_t)(CSAVE_VEC_OFF + i * 16));
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void emit_restore_n(Ctx* c, unsigned ni, unsigned nv) {
-    c->gep.live = 0; /* the call reloaded the register file */
+    c->gep.live = 0; // the call reloaded the register file
     for (unsigned i = 0; i < 16; i++)
         c->foff[i].live = 0;
     for (unsigned i = 0; i < ni; i++)
         ldr_x_sp(&c->a, (int)i, int_save_off(i));
     for (unsigned i = 0; i < nv; i++)
         ldr_q_sp(&c->a, (int)i, (int32_t)(CSAVE_VEC_OFF + i * 16));
-    /* v20..v31 are caller-saved, so the callee is free to have destroyed the
-     * constant cache. Rebuilding it here rather than saving it costs the same
-     * loads and keeps every call site's contract identical to the prologue's. */
+    // v20..v31 are caller-saved, so the callee is free to have destroyed the constant cache. Rebuilding it
+    // here rather than saving it costs the same loads and keeps every call site's contract identical to the
+    // prologue's.
     for (int i = 0; i < c->nkval; i++)
         pool_ldr(c, 2, KREG_BASE + i, c->kval[i]);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static unsigned clamp_regs(unsigned n, unsigned budget) {
     return n < budget ? n : budget;
 }
-/* The whole file — what a call into native code costs. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// The whole file — what a call into native code costs.
+
 static void emit_save_all(Ctx* c) {
     emit_save_n(c, clamp_regs(c->cur_int_regs, NINT), clamp_regs(c->cur_vec_regs, NVEC));
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void emit_restore_all(Ctx* c) {
     emit_restore_n(c, clamp_regs(c->cur_int_regs, NINT), clamp_regs(c->cur_vec_regs, NVEC));
 }
-/* Transitive clobber counts over the module's call graph: what an EIR function
- * can destroy in its caller's register file is its own used counts unioned with
- * everything its subtree can destroy, because a callee's save/restore only
- * covers its own counts and its prologue zeroes every register below them.
- *
- * Relaxation to a fixpoint rather than a topological walk, so a recursive or
- * mutually recursive call graph converges instead of needing a special case:
- * the update is monotone and bounded by the register budget. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Transitive clobber counts over the module's call graph: what an EIR function can destroy in its caller's
+// register file is its own used counts unioned with everything its subtree can destroy, because a callee's
+// save/restore only covers its own counts and its prologue zeroes every register below them.
+//
+// Relaxed to a fixpoint rather than walked topologically so a recursive or mutually recursive call graph
+// converges without a special case: the update is monotone and bounded by the register budget.
+
 static void compute_clobbers(Ctx* c) {
     uint32_t n = c->m->func_count;
     for (uint32_t f = 0; f < n; f++) {
@@ -1241,14 +1534,14 @@ static void compute_clobbers(Ctx* c) {
         }
     }
 }
-/* How much of the register file a call to `fidx` has to spill: the part of the
- * caller's file the callee's subtree can actually destroy, widened to cover any
- * register an argument is marshalled out of — the marshalling reads the saved
- * copies, so an argument register must have been saved even when the callee
- * could not have clobbered it.
- *
- * The pre-pass itself has no table to consult yet; its code is discarded, so
- * the full file is the right answer there. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// How much of the register file a call to `fidx` has to spill: the part of the caller's file the callee's
+// subtree can actually destroy, widened to cover any register an argument is marshalled out of — the
+// marshalling reads the saved copies, so an argument register must have been saved even when the callee
+// could not have clobbered it. The pre-pass has no table to consult yet and its code is discarded, so the
+// full file is the right answer there.
+
 static void call_save_counts(Ctx* c, uint32_t fidx, const EirFuncEntry* fe, const unsigned* arg_reg,
                              const int* arg_is_imm, unsigned nsrc, unsigned* out_ni, unsigned* out_nv) {
     unsigned ni = clamp_regs(c->cur_int_regs, NINT), nv = clamp_regs(c->cur_vec_regs, NVEC);
@@ -1259,7 +1552,7 @@ static void call_save_counts(Ctx* c, uint32_t fidx, const EirFuncEntry* fe, cons
                 continue;
             uint8_t pbyte = c->m->params[fe->params_off + k];
             if ((unsigned)(pbyte >> 4) == c->base_idx)
-                continue; /* the pinned mem base rides in x28; nothing is read */
+                continue; // the pinned mem base rides in x28; nothing is read
             if (eir_type_class((EirType)(pbyte & 0xf)) == EIR_RC_VEC) {
                 unsigned need = clamp_regs(arg_reg[k] + 1, NVEC);
                 if (need > cv)
@@ -1276,18 +1569,24 @@ static void call_save_counts(Ctx* c, uint32_t fidx, const EirFuncEntry* fe, cons
     *out_ni = ni;
     *out_nv = nv;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void emit_call_abs(Ctx* c, void* fn) {
     mov_ri(&c->a, S0G, (uint64_t)(uintptr_t)fn);
     blr(&c->a, S0G);
     note_call(c);
 }
 
-/* ======================================================================== */
-/* Instruction lowering helpers                                               */
-/* ======================================================================== */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ================================== Instruction lowering helpers ==================================
+
 static int icmp_signed(uint8_t pred) {
     return pred == EIR_ICMP_SGT || pred == EIR_ICMP_SGE || pred == EIR_ICMP_SLT || pred == EIR_ICMP_SLE;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int icmp_cc(uint8_t pred) {
     switch (pred) {
         case EIR_ICMP_EQ:
@@ -1314,10 +1613,12 @@ static int icmp_cc(uint8_t pred) {
             return CC_EQ;
     }
 }
-/* Set NZCV for an integer compare and return the condition code to test.
- * 32/64-bit compares run on the pinned operands in place (the W form IS the
- * signed/unsigned 32-bit compare); narrower widths extend into scratch first,
- * exactly like the interpreter's zext/sext. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Set NZCV for an integer compare and return the condition code to test. 32/64-bit compares run on the
+// pinned operands in place (the W form IS the signed/unsigned 32-bit compare); narrower widths extend into
+// scratch first, exactly like the interpreter's zext/sext.
+
 static int emit_icmp_flags(Ctx* c, uint8_t pred, unsigned oty_bits, unsigned a_reg, int b_is_imm, unsigned b_reg,
                            uint64_t b_imm) {
     int sgn = icmp_signed(pred);
@@ -1349,12 +1650,12 @@ static int emit_icmp_flags(Ctx* c, uint8_t pred, unsigned oty_bits, unsigned a_r
     return icmp_cc(pred);
 }
 
-/* fcmp predicate -> AArch64 plan. `cc` is a single condition code when one
- * suffices; otherwise cc == -1 and (cc_a, cc_b) are OR-ed. `constval` >= 0 is
- * the always-true/false answer. Every ordered predicate uses a code that is
- * FALSE on unordered (MI/GT/GE/LS/EQ) and every unordered-or-X predicate a code
- * that is TRUE on unordered (LT/LE/HI/PL/NE/VS) — the reason OLT is MI rather
- * than LT, which unordered's V=1 would satisfy. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// fcmp predicate -> AArch64 plan. `cc` is a single condition code when one suffices; otherwise cc == -1 and
+// (cc_a, cc_b) are OR-ed. `constval` >= 0 is the always-true/false answer. Every ordered predicate uses a
+// code that is FALSE on unordered (MI/GT/GE/LS/EQ) and every unordered-or-X predicate a code that is TRUE
+// on unordered (LT/LE/HI/PL/NE/VS) — the reason OLT is MI rather than LT, which unordered's V=1 satisfies.
+
 static void fcmp_plan(uint8_t pred, int* cc, int* cc_a, int* cc_b, int* constval) {
     *cc = -1;
     *cc_a = *cc_b = -1;
@@ -1396,11 +1697,11 @@ static void fcmp_plan(uint8_t pred, int* cc, int* cc_a, int* cc_b, int* constval
         case EIR_FCMP_ULE:
             *cc = CC_LE;
             break;
-        case EIR_FCMP_ONE: /* ordered AND not-equal */
+        case EIR_FCMP_ONE: // ordered AND not-equal
             *cc_a = CC_MI;
             *cc_b = CC_GT;
             break;
-        case EIR_FCMP_UEQ: /* equal OR unordered */
+        case EIR_FCMP_UEQ: // equal OR unordered
             *cc_a = CC_EQ;
             *cc_b = CC_VS;
             break;
@@ -1415,10 +1716,12 @@ static void fcmp_plan(uint8_t pred, int* cc, int* cc_a, int* cc_b, int* constval
             break;
     }
 }
-/* Scalar fcmp boolean into GPR `dst` (0/1). Operands are already in S0X/S1X.
- * Returns the condition code that still reproduces the boolean from live NZCV,
- * or -1 when the result was a constant or needed two conditions ORed together
- * (no single code describes it) — see nzcv_reg. */
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Scalar fcmp boolean into GPR `dst` (0/1). Operands are already in S0X/S1X. Returns the condition code
+// that still reproduces the boolean from live NZCV, or -1 when the result was a constant or needed two
+// conditions ORed together (no single code describes it) — see nzcv_reg.
+
 static int emit_fcmp_bool(Ctx* c, uint8_t pred, int is32, int dst) {
     int cc, cc_a, cc_b, cval;
     fcmp_plan(pred, &cc, &cc_a, &cc_b, &cval);
@@ -1433,26 +1736,22 @@ static int emit_fcmp_bool(Ctx* c, uint8_t pred, int is32, int dst) {
     }
     cset(&c->a, dst, cc_a);
     cset(&c->a, S1G, cc_b);
-    logic_reg(&c->a, 1, 1, dst, dst, S1G); /* orr dst, dst, S1G */
+    logic_reg(&c->a, 1, 1, dst, dst, S1G); // orr dst, dst, S1G
     return -1;
 }
 
-/* Declared here; defined after the lowering it recurses into is available. */
-/* A single-source shuffle that one AArch64 permute already performs, emitted as
- * that permute instead of a TBL.
- *
- * TBL is general but always costs an index vector: a 16-byte pooled constant,
- * a register to hold it, and — once a hot loop has more of them than the
- * constant cache has slots — an `ldr q` per use, inside the loop. LLVM's
- * oidos loop has no TBL and no shuffle constants at all; ours had four TBLs
- * and two literal loads feeding them. Each pattern below is checked against
- * the selector the instruction itself produces, so a match is a proof rather
- * than a guess.
- *
- * Only exact permutations qualify. An undef lane owes a zero (the
- * interpreter's res = {0,0}), which TBL gives free via an out-of-range index
- * and none of these instructions can express, so the caller must reject undef
- * before asking. Returns 1 when it emitted something. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// A single-source shuffle that one AArch64 permute already performs, emitted as that permute instead of a
+// TBL. TBL is general but always costs an index vector: a 16-byte pooled constant, a register to hold it,
+// and — once a hot loop has more of them than the constant cache has slots — an `ldr q` per use, inside the
+// loop. LLVM's oidos loop has no TBL and no shuffle constants at all; ours had four TBLs and two literal
+// loads feeding them. Each pattern below is checked against the selector the instruction itself produces,
+// so a match is a proof rather than a guess.
+//
+// Only exact permutations qualify. An undef lane owes a zero (the interpreter's res = {0,0}), which TBL
+// gives free via an out-of-range index and none of these instructions can express, so the caller must
+// reject undef before asking. Returns 1 when it emitted something.
+
 static int shuffle_permute(Ctx* c, unsigned n, unsigned esz, const uint64_t* sel, int rd, int rn) {
     unsigned total = n * esz;
     if ((total != 8 && total != 16) || n < 2)
@@ -1473,11 +1772,11 @@ static int shuffle_permute(Ctx* c, unsigned n, unsigned esz, const uint64_t* sel
         vmov(&c->a, Q, rd, rn);
         return 1;
     }
-    if (same) { /* DUP Vd, Vn[l] */
+    if (same) { // DUP Vd, Vn[l]
         vdupe(&c->a, Q, (int)((sel[0] << (size + 1)) | (1u << size)), rd, rn);
         return 1;
     }
-    /* TRN/ZIP/UZP, each fed both halves from the one source. */
+    // TRN/ZIP/UZP, each fed both halves from the one source.
     static const struct {
         int op;
         unsigned kind;
@@ -1488,12 +1787,23 @@ static int shuffle_permute(Ctx* c, unsigned n, unsigned esz, const uint64_t* sel
         for (unsigned i = 0; i < n && ok; i++) {
             uint64_t want;
             switch (perms[p].kind) {
-                case 0: want = i & ~1u; break;      /* trn1 */
-                case 1: want = i | 1u; break;       /* trn2 */
-                case 2: want = i >> 1; break;       /* zip1 */
-                case 3: want = h + (i >> 1); break; /* zip2 */
-                case 4: want = 2 * (i % h); break;  /* uzp1 */
-                default: want = 2 * (i % h) + 1;    /* uzp2 */
+                case 0:
+                    want = i & ~1u;
+                    break; // trn1
+                case 1:
+                    want = i | 1u;
+                    break; // trn2
+                case 2:
+                    want = i >> 1;
+                    break; // zip1
+                case 3:
+                    want = h + (i >> 1);
+                    break; // zip2
+                case 4:
+                    want = 2 * (i % h);
+                    break; // uzp1
+                default:
+                    want = 2 * (i % h) + 1; // uzp2
             }
             ok = sel[i] == want;
         }
@@ -1502,13 +1812,13 @@ static int shuffle_permute(Ctx* c, unsigned n, unsigned esz, const uint64_t* sel
             return 1;
         }
     }
-    /* REV64/REV32/REV16 reverse the lanes within each 8/4/2-byte group. */
+    // REV64/REV32/REV16 reverse the lanes within each 8/4/2-byte group.
     static const struct {
         unsigned bytes;
         int U, opc;
     } revs[] = { { 8, 0, 0 }, { 4, 1, 0 }, { 2, 0, 1 } };
     for (unsigned r = 0; r < sizeof revs / sizeof revs[0]; r++) {
-        unsigned g = revs[r].bytes / esz; /* group size in lanes */
+        unsigned g = revs[r].bytes / esz; // group size in lanes
         if (g < 2 || g > n || revs[r].bytes <= esz)
             continue;
         unsigned ok = 1;
@@ -1522,17 +1832,18 @@ static int shuffle_permute(Ctx* c, unsigned n, unsigned esz, const uint64_t* sel
     return 0;
 }
 
+// Defined after the lowering they recurse into.
 static int compile_block_range(Ctx* c, Cur* co, Cur* cr, Cur* ci, uint32_t blk);
 static int decode_advance(Ctx* c, Cur* co, Cur* cr, Cur* ci, int* is_term);
 
-/* ======================================================================== */
-/* Block pre-scan (mirror of the interpreter's build_blocks)                  */
-/* ======================================================================== */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ====================== Block pre-scan (mirror of the interpreter's build_blocks) ======================
+
 static int scan_blocks(Ctx* c, const EirFuncEntry* fe) {
     c->nblk = fe->bb_count;
     c->has_alloca = 0;
     c->nreload = 0;
-    c->bstart = (uint32_t (*)[3])malloc((size_t)c->nblk * sizeof(*c->bstart));
+    c->bstart = (uint32_t(*)[3])malloc((size_t)c->nblk * sizeof(*c->bstart));
     c->blk_code = (size_t*)calloc(c->nblk, sizeof(size_t));
     if (!c->bstart || !c->blk_code)
         return fail(c, "out of memory (block tables)");
@@ -1566,18 +1877,24 @@ static int scan_blocks(Ctx* c, const EirFuncEntry* fe) {
     return 0;
 }
 
-/* The one instruction step: decode + (optionally) emit. */
+// The one instruction step: decode + (optionally) emit.
 static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, int* is_term);
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static int decode_advance(Ctx* c, Cur* co, Cur* cr, Cur* ci, int* is_term) {
     return lower_one(c, co, cr, ci, 0, 0, is_term);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int compile_block_range(Ctx* c, Cur* co, Cur* cr, Cur* ci, uint32_t blk) {
     c->cur_blk = blk;
-    c->nzcv_reg = -1; /* a block is reachable from anywhere: nothing carries in */
+    // A block is reachable from anywhere, so nothing — flags, GEP cache, flat pointer — carries in.
+    c->nzcv_reg = -1;
     c->gep.live = 0;
     for (unsigned i = 0; i < 16; i++)
-        c->foff[i].live = 0; /* a block is reachable from anywhere: no pointer carries in */
+        c->foff[i].live = 0;
     c->blk_start_len = c->a.len;
     c->lastq.live = 0;
     for (;;) {
@@ -1591,9 +1908,9 @@ static int compile_block_range(Ctx* c, Cur* co, Cur* cr, Cur* ci, uint32_t blk) 
     }
 }
 
-/* Phi-move batching: a run of MOV/MOV_IMM before the terminator is a parallel
- * copy. Moves whose destination is nobody else's pending source go out
- * register-direct; a genuine cycle falls back to a frame-staged two-phase copy. */
+// Phi-move batching: a run of MOV/MOV_IMM before the terminator is a parallel copy. Moves whose destination
+// is nobody else's pending source go out register-direct; a genuine cycle falls back to a frame-staged
+// two-phase copy.
 typedef struct {
     int is_vec;
     int is_v128;
@@ -1604,6 +1921,8 @@ typedef struct {
     uint64_t imm_hi;
     EirType ty;
 } Mov;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static int emit_phi_move_direct(Ctx* c, const Mov* m) {
     if (m->is_v128) {
@@ -1640,6 +1959,8 @@ static int emit_phi_move_direct(Ctx* c, const Mov* m) {
     return c->failed ? -1 : 0;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int flush_phi(Ctx* c, Mov* mv, unsigned n) {
     int done[33] = { 0 };
     unsigned remaining = n;
@@ -1667,7 +1988,7 @@ static int flush_phi(Ctx* c, Mov* mv, unsigned n) {
     }
     if (!remaining)
         return 0;
-    /* Cycle fallback: all reads to frame slots, then all writes. */
+    // Cycle fallback: all reads to frame slots, then all writes.
     for (unsigned k = 0; k < n; k++) {
         if (done[k])
             continue;
@@ -1720,53 +2041,50 @@ static int flush_phi(Ctx* c, Mov* mv, unsigned n) {
     return 0;
 }
 
-/* ---- Flat-memory address forming ------------------------------------------ */
-/* Leave the effective virtual address (the base register plus the signed
- * displacement, summed in 64 bits) in a register and return it; the caller
- * indexes [x28 + w<that>, uxtw], and that UXTW is where the sum wraps to u32.
- * The address this backend forms is therefore exactly the interpreter's
- * `(uint32_t)(base + disp)` (ember_eir_interp.c:1084) — a divergence x64 still
- * has, because it can only narrow the base and folds disp32 into a 64-bit sum
- * on top (issue #119, ADR 0006 §3). Two things ride past that wrap rather than
- * through it, both bounded: an access folded onto the flat pointer, whose scaled
- * imm12 lands on an already-wrapped pointer (`mem_ref_fptr` documents that
- * residue), and a MEMSET's fill, which walks forward from a wrapped start for
- * its whole length (the length bound is #130). Only the address scratch
- * registers are touched, so a staged store value in S1G survives. */
+// ---- Flat-memory address forming ----
+// Leaves the effective virtual address (base register plus signed displacement, summed in 64 bits) in a
+// register and returns it; the caller indexes [x28 + w<that>, uxtw], and that UXTW is where the sum wraps
+// to u32. The address formed is therefore exactly the interpreter's `(uint32_t)(base + disp)`
+// (ember_eir_interp.c:1084) — a divergence x64 still has, because it can only narrow the base and folds
+// disp32 into a 64-bit sum on top (issue #119, ADR 0006 §3). Two things ride past that wrap rather than
+// through it, both bounded: an access folded onto the flat pointer, whose scaled imm12 lands on an
+// already-wrapped pointer (mem_ref_fptr documents that residue), and a MEMSET's fill, which walks forward
+// from a wrapped start for its whole length (length bound is #130). Only the address scratch registers are
+// touched, so a staged store value in S1G survives.
 static int mem_addr(Ctx* c, int has_base, unsigned basereg, int64_t disp);
 
-/* Where one access lands: either the register-offset form this backend has
- * always used, or an offset off the block's flat pointer. */
+// Where one access lands: either the register-offset form this backend has always used, or an offset off
+// the block's flat pointer.
 typedef struct {
-    int rn;          /* base register of the addressing mode */
-    int rm;          /* offset register, or -1 when the scaled immediate applies */
-    uint32_t scaled; /* byte offset / access size, valid when rm < 0 */
-    int64_t off;     /* the same offset in bytes */
+    int rn;          // base register of the addressing mode
+    int rm;          // offset register, or -1 when the scaled immediate applies
+    uint32_t scaled; // byte offset / access size, valid when rm < 0
+    int64_t off;     // the same offset in bytes
 } MemRef;
 
-/* Does a byte distance encode as the scaled unsigned immediate of an access of
- * this width? Split out from the caller because it is the whole of the decision
- * to fold or fall back, and it is the one part of this scheme that can be
- * checked exhaustively on a host that cannot run a byte of the output. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Does a byte distance encode as the scaled unsigned immediate of an access of this width? Split out
+// because it is the whole of the decision to fold or fall back, and the one part of this scheme that can be
+// checked exhaustively on a host that cannot run a byte of the output.
+
 static int fptr_off_fits(int64_t d, unsigned nbytes) {
     if (nbytes == 0 || d < 0)
         return 0;
     return (uint64_t)d % nbytes == 0 && (uint64_t)d / nbytes <= 0xfffu;
 }
 
-/* Answer the access from FPTR when the base register aliases it, and otherwise
- * make it alias by forming the pointer here — the first access down an address
- * chain pays one ADD so that every later one pays nothing.
- *
- * What makes this exact is that FPTR is `HB + uxtw(<the same 64-bit sum mem_addr
- * would have computed>)`: the wrap the interpreter owes has happened in the
- * pointer itself, so the anchored access matches the register-offset form
- * exactly. The distances folded onto the later accesses are differences of
- * displacements off that one base, required non-negative and inside the scaled
- * imm12, and they ride on top of the wrapped pointer in 64 bits. That leaves the
- * one residue x64 has everywhere: an access at most imm12*size past a pointer
- * anchored just under 4 GiB reaches past the window instead of wrapping into it,
- * which the guard band faults on (issue #119). */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Answer the access from FPTR when the base register aliases it, and otherwise make it alias by forming the
+// pointer here — the first access down an address chain pays one ADD so every later one pays nothing.
+//
+// What makes this exact is that FPTR is `HB + uxtw(<the same 64-bit sum mem_addr would have computed>)`:
+// the wrap the interpreter owes has happened in the pointer itself, so the anchored access matches the
+// register-offset form exactly. The distances folded onto later accesses are differences of displacements
+// off that one base, required non-negative and inside the scaled imm12, riding on top of the wrapped
+// pointer in 64 bits. That leaves the one residue x64 has everywhere: an access at most imm12*size past a
+// pointer anchored just under 4 GiB reaches past the window instead of wrapping into it, which the guard
+// band faults on (issue #119).
+
 static int mem_ref_fptr(Ctx* c, unsigned basereg, int64_t disp, unsigned nbytes, MemRef* out) {
     if (basereg >= 16 || basereg >= NINT || nbytes == 0)
         return 0;
@@ -1774,22 +2092,19 @@ static int mem_ref_fptr(Ctx* c, unsigned basereg, int64_t disp, unsigned nbytes,
     if (c->foff[basereg].live) {
         d = c->foff[basereg].off + disp;
         if (!fptr_off_fits(d, nbytes))
-            return 0; /* checked before anything is emitted, so a miss costs nothing */
+            return 0; // checked before anything is emitted, so a miss costs nothing
     } else {
-        /* Two shapes are worth forming a pointer for, and neither pays for it.
-         * The block's latest GEP result has a chain behind it to amortise the
-         * ADD over. A base carrying a displacement spends an instruction per
-         * access forming base+disp on the register-offset form, so the pointer
-         * replaces that arithmetic instead of adding to it. A bare base with no
-         * displacement is neither — its accesses already cost nothing but
-         * themselves — so it stays on the register-offset form. */
+        // Two shapes are worth forming a pointer for, and neither pays for it. The block's latest GEP
+        // result has a chain behind it to amortise the ADD over. A base carrying a displacement spends an
+        // instruction per access forming base+disp on the register-offset form, so the pointer replaces
+        // that arithmetic instead of adding to it. A bare base with no displacement is neither — its
+        // accesses already cost nothing but themselves — so it stays on the register-offset form.
         if (disp == 0 && !(c->gep.live && c->gep.dst == basereg))
             return 0;
-        /* The displacement rides the access when it encodes, and is folded into
-         * the pointer when it does not. Folding it is what lets a base reached
-         * at a large constant offset anchor at all: the lifter hands this
-         * backend whole flat-memory VAs as displacements, far past any scaled
-         * imm12, and only their differences are small. */
+        // The displacement rides the access when it encodes, and folds into the pointer when it does not.
+        // Folding is what lets a base reached at a large constant offset anchor at all: the lifter hands
+        // this backend whole flat-memory VAs as displacements, far past any scaled imm12, and only their
+        // differences are small.
         d = disp;
         if (!fptr_off_fits(d, nbytes)) {
             anchor = disp;
@@ -1798,9 +2113,9 @@ static int mem_ref_fptr(Ctx* c, unsigned basereg, int64_t disp, unsigned nbytes,
         int ar = anchor ? mem_addr(c, 1, basereg, anchor) : (int)basereg;
         if (c->failed)
             return 0;
-        add_uxtw(&c->a, FPTR, HB, ar); /* add x27, x28, w<base + anchor>, uxtw */
+        add_uxtw(&c->a, FPTR, HB, ar); // add x27, x28, w<base + anchor>, uxtw
         for (unsigned i = 0; i < 16; i++)
-            c->foff[i].live = 0; /* the previous pointer is gone with its aliases */
+            c->foff[i].live = 0; // the previous pointer is gone with its aliases
         c->foff[basereg].live = 1;
         c->foff[basereg].off = -anchor;
     }
@@ -1810,6 +2125,8 @@ static int mem_ref_fptr(Ctx* c, unsigned basereg, int64_t disp, unsigned nbytes,
     out->off = d;
     return 1;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static void mem_ref(Ctx* c, int has_base, unsigned basereg, int64_t disp, unsigned nbytes, MemRef* out) {
     out->rn = HB;
@@ -1821,12 +2138,12 @@ static void mem_ref(Ctx* c, int has_base, unsigned basereg, int64_t disp, unsign
     out->rm = mem_addr(c, has_base, basereg, disp);
 }
 
-/* May two 128-bit accesses at `lo` and `hi` off one base become a pair? They
- * must be exactly one access apart, the lower one must encode as the signed,
- * 16-scaled imm7, and — for a load only — they must not name the same register,
- * which LDP leaves CONSTRAINED UNPREDICTABLE. STP with one source twice is
- * well defined. Split out for the same reason as fptr_off_fits: this predicate
- * is the whole decision and is exhaustively checkable off-target. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// May two 128-bit accesses at `lo` and `hi` off one base become a pair? They must be exactly one access
+// apart, the lower one must encode as the signed 16-scaled imm7, and — for a load only — they must not name
+// the same register, which LDP leaves CONSTRAINED UNPREDICTABLE (STP with one source twice is well
+// defined). Split out for the same reason as fptr_off_fits: exhaustively checkable off-target.
+
 static int q_pair_ok(int L, int64_t lo, int64_t hi, int lo_rt, int hi_rt) {
     if (hi - lo != 16 || lo % 16 != 0)
         return 0;
@@ -1835,16 +2152,16 @@ static int q_pair_ok(int L, int64_t lo, int64_t hi, int lo_rt, int hi_rt) {
     return !L || lo_rt != hi_rt;
 }
 
-/* Emit one access through whichever addressing mode `mr` selected, fusing it
- * with the access emitted immediately before when the two form an LDP/STP.
- *
- * The fusion is a peephole on the emitted words rather than a lookahead in the
- * decoder, which is what lets it see through the address arithmetic EIR puts
- * between two loads: a displacement folded onto the flat pointer emits nothing,
- * so the two accesses really are adjacent by the time they get here. Adjacency
- * also settles the ordering question — there is no third instruction to move
- * across, and the two addresses are 16 bytes apart on the same base, so they
- * cannot overlap. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Emit one access through whichever addressing mode `mr` selected, fusing it with the access emitted
+// immediately before when the two form an LDP/STP.
+//
+// The fusion is a peephole on the emitted words rather than a lookahead in the decoder, which is what lets
+// it see through the address arithmetic EIR puts between two loads: a displacement folded onto the flat
+// pointer emits nothing, so the two accesses really are adjacent by the time they get here. Adjacency also
+// settles the ordering question — no third instruction to move across, and the two addresses are 16 bytes
+// apart on the same base, so they cannot overlap.
+
 static void mem_emit(Ctx* c, int size, int V, int opc, int Rt, const MemRef* mr) {
     if (mr->rm >= 0) {
         c->lastq.live = 0;
@@ -1852,7 +2169,7 @@ static void mem_emit(Ctx* c, int size, int V, int opc, int Rt, const MemRef* mr)
         return;
     }
     int is_q = V && size == 0 && opc >= 2;
-    int L = opc & 1; /* q-form: opc 3 loads, 2 stores */
+    int L = opc & 1; // q-form: opc 3 loads, 2 stores
     if (is_q && c->lastq.live && c->a.len == c->lastq.end && c->lastq.end - 4 >= c->blk_start_len
         && c->lastq.rn == mr->rn && c->lastq.L == L) {
         int64_t lo = c->lastq.off < mr->off ? c->lastq.off : mr->off;
@@ -1860,9 +2177,9 @@ static void mem_emit(Ctx* c, int size, int V, int opc, int Rt, const MemRef* mr)
         int lo_rt = c->lastq.off < mr->off ? c->lastq.rt : Rt;
         int hi_rt = c->lastq.off < mr->off ? Rt : c->lastq.rt;
         if (q_pair_ok(L, lo, hi, lo_rt, hi_rt)) {
-            c->a.len = c->lastq.end - 4; /* drop the access this pair subsumes */
+            c->a.len = c->lastq.end - 4; // drop the access this pair subsumes
             ldstp_q(&c->a, L, lo_rt, hi_rt, mr->rn, (int)(lo / 16));
-            c->lastq.live = 0; /* a third access must not fuse into the pair */
+            c->lastq.live = 0; // a third access must not fuse into the pair
             return;
         }
     }
@@ -1874,6 +2191,8 @@ static void mem_emit(Ctx* c, int size, int V, int opc, int Rt, const MemRef* mr)
     c->lastq.rn = mr->rn;
     c->lastq.off = mr->off;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static int mem_addr(Ctx* c, int has_base, unsigned basereg, int64_t disp) {
     if (has_base && basereg != c->base_idx) {
@@ -1895,28 +2214,29 @@ static int mem_addr(Ctx* c, int has_base, unsigned basereg, int64_t disp) {
         addsub_reg(&c->a, 1, 0, 0, S2G, bp, dr, 0, 0);
         return S2G;
     }
-    /* No base (or the pinned base, which reads 0): the displacement IS the VA.
-     * Cached, this returns the resident register and the access costs nothing
-     * but its own load/store — callers only ever read what they get back. */
+    // No base (or the pinned base, which reads 0): the displacement IS the VA. Cached, this returns the
+    // resident register and the access costs nothing but its own load/store — callers only read what they
+    // get back.
     return int_const_reg(c, S2G, (uint64_t)(uint32_t)(uint64_t)disp);
 }
-
-/* ---- FMT_VAL: packed 128-bit vector value ops ----------------------------- */
+// ---- FMT_VAL: packed 128-bit vector value ops ----
 typedef struct {
     int is_imm;
     unsigned reg;
     JV128 vimm;
 } VecSrc;
 
-/* Packed fcmp plan: `op` 0=fcmeq 1=fcmgt 2=fcmge, optionally OR-ed with a
- * second compare and/or bitwise-inverted. NEON has no unordered predicates, so
- * every U* predicate is the negation of its ordered complement. */
+// Packed fcmp plan: `op` 0=fcmeq 1=fcmgt 2=fcmge, optionally OR-ed with a second compare and/or
+// bitwise-inverted. NEON has no unordered predicates, so every U* predicate is the negation of its ordered
+// complement.
 typedef struct {
     int op1, swap1;
     int op2, swap2, has2;
     int neg;
     int constval;
 } VFcmpPlan;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static void vfcmp_plan(uint8_t pred, VFcmpPlan* p) {
     memset(p, 0, sizeof(*p));
@@ -1939,13 +2259,13 @@ static void vfcmp_plan(uint8_t pred, VFcmpPlan* p) {
             p->op1 = 2;
             p->swap1 = 1;
             break;
-        case EIR_FCMP_ONE: /* a > b OR a < b */
+        case EIR_FCMP_ONE: // a > b OR a < b
             p->op1 = 1;
             p->op2 = 1;
             p->swap2 = 1;
             p->has2 = 1;
             break;
-        case EIR_FCMP_ORD: /* a >= b OR a < b */
+        case EIR_FCMP_ORD: // a >= b OR a < b
             p->op1 = 2;
             p->op2 = 1;
             p->swap2 = 1;
@@ -1998,6 +2318,9 @@ static void vfcmp_plan(uint8_t pred, VFcmpPlan* p) {
             break;
     }
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vfcmp_emit(Asm* a, int which, int Q, int dbl, int Rd, int Rn, int Rm) {
     if (which == 0)
         vfcmeq(a, Q, dbl, Rd, Rn, Rm);
@@ -2007,6 +2330,8 @@ static void vfcmp_emit(Asm* a, int which, int Q, int dbl, int Rd, int Rn, int Rm
         vfcmge(a, Q, dbl, Rd, Rn, Rm);
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int lower_vec_val(Ctx* c, EirOp op, EirType rty, EirType aux, unsigned dst, VecSrc* src, unsigned nsrc) {
     EirType elem = eir_vec_elem(rty);
     unsigned ebits = type_bits(elem);
@@ -2015,7 +2340,7 @@ static int lower_vec_val(Ctx* c, EirOp op, EirType rty, EirType aux, unsigned ds
     for (unsigned k = 0; k < nsrc; k++)
         if (!src[k].is_imm && src[k].reg >= NVEC)
             return fail(c, "EIR VEC register index exceeds the a64 backend budget");
-    int Q = (eir_vec_bits(rty) == 128); /* v2f32 is the half-register form */
+    int Q = (eir_vec_bits(rty) == 128); // v2f32 is the half-register form
     int dbl = (ebits == 64);
     int dx = (int)dst;
 
@@ -2035,15 +2360,14 @@ static int lower_vec_val(Ctx* c, EirOp op, EirType rty, EirType aux, unsigned ds
             if (src[1].is_imm)
                 set_vec_const(c, S1X, src[1].vimm);
             if (op == EIR_OP_FMIN || op == EIR_OP_FMAX) {
-                /* x86 MINPD/MAXPD semantics: an unordered or equal lane yields
-                 * the SECOND operand, which NEON's FMIN/FMAX do not do (they
-                 * propagate NaN and are commutative on equal). Build the mask
-                 * with FCMGT — false on unordered and on equal — and blend. */
+                // x86 MINPD/MAXPD semantics: an unordered or equal lane yields the SECOND operand, which
+                // NEON's FMIN/FMAX do not do (they propagate NaN and are commutative on equal). Build the
+                // mask with FCMGT — false on unordered and on equal — and blend.
                 int m = (dx != ar && dx != br) ? dx : VC0;
                 if (op == EIR_OP_FMIN)
-                    vfcmgt(&c->a, Q, dbl, m, br, ar); /* a < b */
+                    vfcmgt(&c->a, Q, dbl, m, br, ar); // a < b
                 else
-                    vfcmgt(&c->a, Q, dbl, m, ar, br); /* a > b */
+                    vfcmgt(&c->a, Q, dbl, m, ar, br); // a > b
                 emit_blend(c, Q, dx, m, ar, br);
                 break;
             }
@@ -2061,7 +2385,7 @@ static int lower_vec_val(Ctx* c, EirOp op, EirType rty, EirType aux, unsigned ds
             int ar = src[0].is_imm ? S0X : (int)src[0].reg;
             if (src[0].is_imm)
                 set_vec_const(c, S0X, src[0].vimm);
-            simd2(&c->a, Q, 1, 2 | dbl, 0x0F, dx, ar); /* fneg */
+            simd2(&c->a, Q, 1, 2 | dbl, 0x0F, dx, ar); // fneg
             break;
         }
         case EIR_OP_FPTRUNC: {
@@ -2070,14 +2394,14 @@ static int lower_vec_val(Ctx* c, EirOp op, EirType rty, EirType aux, unsigned ds
             int ar = src[0].is_imm ? S0X : (int)src[0].reg;
             if (src[0].is_imm)
                 set_vec_const(c, S0X, src[0].vimm);
-            simd2(&c->a, 0, 0, 1, 0x16, dx, ar); /* fcvtn Vd.2s, Vn.2d (zeroes hi) */
+            simd2(&c->a, 0, 0, 1, 0x16, dx, ar); // fcvtn Vd.2s, Vn.2d (zeroes hi)
             break;
         }
         case EIR_OP_FPEXT: {
             if (aux != EIR_T_V2F32 || rty != EIR_T_V2F64)
                 return fail(c, "EIR packed fpext with unexpected types");
             int ar = src[0].is_imm ? vec_const_reg(c, S0X, src[0].vimm) : (int)src[0].reg;
-            simd2(&c->a, 0, 0, 1, 0x17, dx, ar); /* fcvtl Vd.2d, Vn.2s */
+            simd2(&c->a, 0, 0, 1, 0x17, dx, ar); // fcvtl Vd.2d, Vn.2s
             break;
         }
         case EIR_OP_AND:
@@ -2096,9 +2420,8 @@ static int lower_vec_val(Ctx* c, EirOp op, EirType rty, EirType aux, unsigned ds
             break;
         }
         case EIR_OP_SELECT: {
-            /* Per-lane blend: BSL is exactly (mask & a) | (~mask & b), the SSE2
-             * andps/andnps/orps triple the interpreter mirrors bit-for-bit.
-             * mask=src0, a=src1, b=src2. */
+            // Per-lane blend: BSL is exactly (mask & a) | (~mask & b), the SSE2 andps/andnps/orps triple
+            // the interpreter mirrors bit-for-bit. mask=src0, a=src1, b=src2.
             if (nsrc < 3)
                 return fail(c, "EIR packed select with too few operands");
             int ar = src[1].is_imm ? vec_const_reg(c, S0X, src[1].vimm) : (int)src[1].reg;
@@ -2114,9 +2437,9 @@ static int lower_vec_val(Ctx* c, EirOp op, EirType rty, EirType aux, unsigned ds
         }
         case EIR_OP_SEXT:
         case EIR_OP_ZEXT: {
-            /* In-corpus this is always the identity mask broadening (map_type
-             * already carries <N x i1> masks at the destination lane width); a
-             * genuine lane-width change is a hard error until a bin needs it. */
+            // In-corpus this is always the identity mask broadening (map_type already carries <N x i1>
+            // masks at the destination lane width); a genuine lane-width change is a hard error until a bin
+            // needs it.
             unsigned src_ebits = type_bits(eir_vec_elem(aux));
             if (src_ebits != ebits)
                 return fail(c, "EIR packed sext/zext with lane-width change not supported by a64 backend");
@@ -2129,11 +2452,12 @@ static int lower_vec_val(Ctx* c, EirOp op, EirType rty, EirType aux, unsigned ds
     return c->failed ? -1 : 0;
 }
 
-/* Map a runtime callee onto a hardware rounding instruction, or -1 if it is not
- * one. floor/ceil/trunc pick an explicit mode; nearbyint/rint round per FPCR
- * (default RNE — the same fenv the interpreter's libm call rounds under, and
- * EIR has no op that changes the mode). Returns the scalar fp1 opcode and fills
- * the NEON (U, size-high-bit, opcode) triple for the packed form. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Map a runtime callee onto a hardware rounding instruction, or -1 if it is not one. floor/ceil/trunc pick
+// an explicit mode; nearbyint/rint round per FPCR (default RNE — the same fenv the interpreter's libm call
+// rounds under, and EIR has no op that changes the mode). Returns the scalar fp1 opcode and fills the NEON
+// (U, size-high-bit, opcode) triple for the packed form.
+
 static int round_op_for_callee(uint8_t callee, int* vU, int* vsize_hi, int* vopc) {
     switch (callee) {
         case EIR_CALL_FLOOR:
@@ -2162,11 +2486,12 @@ static int round_op_for_callee(uint8_t callee, int* vU, int* vsize_hi, int* vopc
     }
 }
 
-/* x86 cvttsd2si semantics for a double already in S0X: NaN or an out-of-range
- * input yields the integer indefinite (0x80000000 / 0x8000000000000000), which
- * is what the interpreter's fptosi_x86 reproduces and what the x64 backend gets
- * from the hardware. AArch64's FCVTZS saturates towards the nearest
- * representable integer instead, so the range test has to be explicit. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// x86 cvttsd2si semantics for a double already in S0X: NaN or an out-of-range input yields the integer
+// indefinite (0x80000000 / 0x8000000000000000), which the interpreter's fptosi_x86 reproduces and the x64
+// backend gets from hardware. AArch64's FCVTZS saturates towards the nearest representable integer instead,
+// so the range test has to be explicit.
+
 static void emit_fp_to_int_x86(Ctx* c, int wide, int r) {
     JV128 lo = { 0, 0 }, hi = { 0, 0 };
     double dlo = wide ? -9223372036854775808.0 : -2147483648.0;
@@ -2174,22 +2499,22 @@ static void emit_fp_to_int_x86(Ctx* c, int wide, int r) {
     memcpy(&lo.lo, &dlo, 8);
     memcpy(&hi.lo, &dhi, 8);
     fcmp_rr(&c->a, FP_D, S0X, fp_const_reg(c, S1X, lo.lo, 0));
-    cset(&c->a, S0G, CC_GE); /* ordered && x >= lo (false on NaN) */
+    cset(&c->a, S0G, CC_GE); // ordered && x >= lo (false on NaN)
     fcmp_rr(&c->a, FP_D, S0X, fp_const_reg(c, S1X, hi.lo, 0));
-    cset(&c->a, S1G, CC_MI); /* ordered && x <  hi (false on NaN) */
-    /* ANDS, so "in range" is readable straight off NZCV; neither FCVTZS nor the
-     * MOVZ/MOVK sequence below writes flags, so no separate cmp is needed. */
+    cset(&c->a, S1G, CC_MI); // ordered && x <  hi (false on NaN)
+    // ANDS, so "in range" is readable straight off NZCV; neither FCVTZS nor the MOVZ/MOVK sequence below
+    // writes flags, so no separate cmp is needed.
     logic_reg(&c->a, 1, 3, S0G, S0G, S1G);
-    fpint(&c->a, wide, FP_D, 3, 0, r, S0X); /* fcvtzs W|X r, d16 */
+    fpint(&c->a, wide, FP_D, 3, 0, r, S0X); // fcvtzs W|X r, d16
     mov_ri(&c->a, S1G, wide ? 0x8000000000000000ull : 0x80000000ull);
     csel(&c->a, 1, r, r, S1G, CC_NE, 0);
 }
 
-/* Put an EIR 0/1 boolean's truth into NZCV so a csel or b.cond can test it with
- * NE. This is the fallback path: when the compare that produced the boolean is
- * still the last thing emitted it already owns NZCV and its own condition is
- * used instead (see nzcv_reg). Shared by select and br_cond so the two cannot
- * drift apart. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Put an EIR 0/1 boolean's truth into NZCV so a csel or b.cond can test it with NE. This is the fallback
+// path: when the compare that produced the boolean is still the last thing emitted it already owns NZCV and
+// its own condition is used instead (see nzcv_reg). Shared by select and br_cond so the two cannot drift.
+
 static void materialize_bool_nzcv(Ctx* c, int scratch, int is_imm, uint64_t imm, unsigned reg) {
     int p = scratch;
     if (is_imm)
@@ -2198,17 +2523,18 @@ static void materialize_bool_nzcv(Ctx* c, int scratch, int is_imm, uint64_t imm,
         p = int_operand(c, reg, scratch);
     if (c->failed)
         return;
-    ubfx_w(&c->a, scratch, p, 1);                  /* cond & 1 */
-    addsub_imm(&c->a, 1, 1, 1, ZR, scratch, 0, 0); /* cmp cond, #0 */
+    ubfx_w(&c->a, scratch, p, 1);                  // cond & 1
+    addsub_imm(&c->a, 1, 1, 1, ZR, scratch, 0, 0); // cmp cond, #0
 }
 
-/* Full lowering of one instruction. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Full lowering of one instruction.
+
 static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, int* is_term) {
     *is_term = 0;
 
-    /* Take the carried compare and clear it in the same breath, so only this op
-     * can fuse it and only an op a compare emitted immediately before ever
-     * sees one. */
+    // Take the carried compare and clear it in the same breath, so only this op can fuse it and only an op
+    // a compare emitted immediately before ever sees one.
     int fuse_reg = -1, fuse_cc = -1;
     if (emit) {
         fuse_reg = c->nzcv_reg;
@@ -2221,7 +2547,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
         return fail(c, "unknown EIR opcode");
     EirOp op = (EirOp)opb;
 
-    /* Handle a phi-move run specially so we can batch it as a parallel copy. */
+    // A phi-move run is handled specially so it can be batched as a parallel copy.
     if (op == EIR_OP_MOV || op == EIR_OP_MOV_IMM) {
         Mov mv[33];
         unsigned n = 0;
@@ -2381,7 +2707,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (rvec && dst >= NVEC)
                 return fail(c, "EIR value dst vec register over budget");
 
-            /* --- integer binary ops --- */
+            // --- integer binary ops ---
             if (op == EIR_OP_ADD || op == EIR_OP_SUB || op == EIR_OP_MUL || op == EIR_OP_AND || op == EIR_OP_OR
                 || op == EIR_OP_XOR) {
                 int r = int_result_reg(c, dst);
@@ -2395,8 +2721,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 } else {
                     ap = int_operand(c, src[0].reg, S0G);
                 }
-                /* ADD/SUB fold a small immediate; the logical and multiply forms
-                 * always take a register (no bitmask-immediate encoder here). */
+                // ADD/SUB fold a small immediate; the logical and multiply forms always take a register (no
+                // bitmask-immediate encoder here).
                 if (src[1].is_imm && (op == EIR_OP_ADD || op == EIR_OP_SUB)) {
                     int64_t v = (int64_t)src[1].ival;
                     int neg = (op == EIR_OP_SUB);
@@ -2411,12 +2737,10 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                         return 0;
                     }
                 }
-                /* MUL by a constant: strength-reduce the shapes an array stride
-                 * actually takes. `mov x17,#48; mul w7,w6,w17` on the oidos
-                 * address chain becomes `add w7,w6,w6,lsl #1; lsl w7,w7,#4` —
-                 * same instruction count, a third of the latency, and no
-                 * scratch register. ADD-with-shifted-ZR *is* LSL, so this needs
-                 * no new encoder. */
+                // MUL by a constant: strength-reduce the shapes an array stride actually takes.
+                // `mov x17,#48; mul w7,w6,w17` on the oidos address chain becomes
+                // `add w7,w6,w6,lsl #1; lsl w7,w7,#4` — same instruction count, a third of the latency, and
+                // no scratch register. ADD-with-shifted-ZR *is* LSL, so this needs no new encoder.
                 if (op == EIR_OP_MUL && src[1].is_imm && !src[0].is_imm) {
                     uint64_t v = src[1].ival;
                     if (!sf)
@@ -2427,7 +2751,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                         v >>= 1;
                         s++;
                     }
-                    /* v is now odd: 1 for a pure power of two, 2^e+1 otherwise. */
+                    // v is now odd: 1 for a pure power of two, 2^e+1 otherwise.
                     unsigned e = 0;
                     if (v > 1) {
                         uint64_t t = v - 1;
@@ -2436,7 +2760,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                             e++;
                         }
                         if (t != 1)
-                            e = 0; /* not 2^e+1 — fall through to MUL */
+                            e = 0; // not 2^e+1 — fall through to MUL
                     }
                     if (src[1].ival != 0 && s < lim && (v == 1 || e) && e < lim) {
                         if (e)
@@ -2484,18 +2808,17 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             }
 
-            /* --- shifts --- */
+            // --- shifts ---
             if (op == EIR_OP_SHL || op == EIR_OP_LSHR || op == EIR_OP_ASHR) {
                 int r = int_result_reg(c, dst);
                 if (c->failed)
                     return -1;
-                /* Read the count first: the value staging below writes S0G. */
+                // Read the count first: the value staging below writes S0G.
                 int cnt = -1;
                 if (!src[1].is_imm)
                     cnt = int_operand(c, src[1].reg, S1G);
-                /* Build the value in the destination unless that would clobber
-                 * the count register before the shift reads it. Staging in S0G
-                 * otherwise costs a copy in and a copy back out. */
+                // Build the value in the destination unless that would clobber the count register before
+                // the shift reads it. Staging in S0G otherwise costs a copy in and a copy back out.
                 int w = (r == cnt) ? S0G : r;
                 if (src[0].is_imm)
                     load_int_imm(c, w, op == EIR_OP_LSHR ? (src[0].ival & width_mask(wbits)) : src[0].ival);
@@ -2507,8 +2830,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     zext_reg(c, w, wbits);
                 else if (op == EIR_OP_ASHR)
                     sext_reg(c, w, wbits);
-                /* The 64-bit shift masks its count to 63, matching the
-                 * interpreter's `count & 63` on the extended value. */
+                // The 64-bit shift masks its count to 63, matching the interpreter's `count & 63` on the
+                // extended value.
                 if (src[1].is_imm) {
                     unsigned s = (unsigned)(src[1].ival & 63);
                     if (s) {
@@ -2522,15 +2845,15 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 } else {
                     shiftv(&c->a, 1, w, w, cnt, op == EIR_OP_SHL ? 0 : (op == EIR_OP_LSHR ? 1 : 2));
                 }
-                /* A value already zero-extended to wbits cannot gain bits above
-                 * wbits under a right shift — the trailing mask is dead there. */
+                // A value already zero-extended to wbits cannot gain bits above wbits under a right shift —
+                // the trailing mask is dead there.
                 if (op != EIR_OP_LSHR)
                     mask_reg(c, w, wbits);
-                mov_rr(&c->a, 1, r, w); /* elided when w == r */
+                mov_rr(&c->a, 1, r, w); // elided when w == r
                 return 0;
             }
 
-            /* --- funnel shifts (llvm.fshl/fshr; kklangzeug's rol/ror) --- */
+            // --- funnel shifts (llvm.fshl/fshr; kklangzeug's rol/ror) ---
             if (op == EIR_OP_FSHL || op == EIR_OP_FSHR) {
                 unsigned w = wbits ? wbits : 1;
                 if (nsrc < 3)
@@ -2553,27 +2876,27 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     load_int_reg(c, S3G, src[2].reg);
                 if (c->failed)
                     return -1;
-                /* s = src2 mod w; w is a power of two, so that is an AND. */
+                // s = src2 mod w; w is a power of two, so that is an AND.
                 mov_ri(&c->a, S2G, (uint64_t)(w - 1));
-                logic_reg(&c->a, 1, 0, S3G, S3G, S2G); /* and s, s, w-1 */
-                size_t skip = hole(&c->a);             /* cbz s, Lzero */
+                logic_reg(&c->a, 1, 0, S3G, S3G, S2G); // and s, s, w-1
+                size_t skip = hole(&c->a);             // cbz s, Lzero
                 if (op == EIR_OP_FSHL)
-                    shiftv(&c->a, 1, S0G, S0G, S3G, 0); /* lsl a, a, s */
+                    shiftv(&c->a, 1, S0G, S0G, S3G, 0); // lsl a, a, s
                 else
-                    shiftv(&c->a, 1, S0G, S0G, S3G, 1); /* lsr b, b, s */
+                    shiftv(&c->a, 1, S0G, S0G, S3G, 1); // lsr b, b, s
                 mov_ri(&c->a, S2G, (uint64_t)w);
-                addsub_reg(&c->a, 1, 1, 0, S3G, S2G, S3G, 0, 0); /* s = w - s */
+                addsub_reg(&c->a, 1, 1, 0, S3G, S2G, S3G, 0, 0); // s = w - s
                 shiftv(&c->a, 1, S1G, S1G, S3G, op == EIR_OP_FSHL ? 1 : 0);
-                logic_reg(&c->a, 1, 1, S0G, S0G, S1G); /* orr */
+                logic_reg(&c->a, 1, 1, S0G, S0G, S1G); // orr
                 patch_cbz(&c->a, skip, 1, 0, S3G);
-                /* s == 0 falls through with S0G == the primary operand — exactly
-                 * the fshl->a / fshr->b zero-shift semantics. */
+                // s == 0 falls through with S0G == the primary operand — exactly the fshl->a / fshr->b
+                // zero-shift semantics.
                 mask_reg(c, S0G, wbits);
                 store_int_reg(c, dst, S0G);
                 return 0;
             }
 
-            /* --- integer divide / remainder (zero divisor -> 0) --- */
+            // --- integer divide / remainder (zero divisor -> 0) ---
             if (op == EIR_OP_UDIV || op == EIR_OP_SDIV || op == EIR_OP_UREM || op == EIR_OP_SREM) {
                 int sgn = (op == EIR_OP_SDIV || op == EIR_OP_SREM);
                 int want_rem = (op == EIR_OP_UREM || op == EIR_OP_SREM);
@@ -2595,11 +2918,11 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     zext_reg(c, S1G, wbits);
                 if (c->failed)
                     return -1;
-                divr(&c->a, 1, S2G, S0G, S1G, sgn); /* 0 for a zero divisor */
+                divr(&c->a, 1, S2G, S0G, S1G, sgn); // 0 for a zero divisor
                 if (want_rem) {
-                    madd(&c->a, 1, S0G, S2G, S1G, S0G, 1); /* msub: a - (a/b)*b */
+                    madd(&c->a, 1, S0G, S2G, S1G, S0G, 1); // msub: a - (a/b)*b
                     addsub_imm(&c->a, 1, 1, 1, ZR, S1G, 0, 0);
-                    csel(&c->a, 1, S0G, ZR, S0G, CC_EQ, 0); /* b == 0 -> 0 */
+                    csel(&c->a, 1, S0G, ZR, S0G, CC_EQ, 0); // b == 0 -> 0
                 } else {
                     mov_rr(&c->a, 1, S0G, S2G);
                 }
@@ -2608,7 +2931,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             }
 
-            /* --- float arithmetic --- */
+            // --- float arithmetic ---
             if (op == EIR_OP_FADD || op == EIR_OP_FSUB || op == EIR_OP_FMUL || op == EIR_OP_FDIV || op == EIR_OP_FMIN
                 || op == EIR_OP_FMAX) {
                 int is32 = (rty == EIR_T_F32);
@@ -2623,9 +2946,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 if (src[1].is_imm)
                     br = fp_const_reg(c, S1X, src[1].fbits, is32);
                 if (op == EIR_OP_FMIN || op == EIR_OP_FMAX) {
-                    /* x86 MINSD/MAXSD: the SECOND operand wins an unordered or
-                     * equal compare. MI and GT are both false in those cases, so
-                     * the fcsel picks b — NEON's FMIN/FMAX would not. */
+                    // x86 MINSD/MAXSD: the SECOND operand wins an unordered or equal compare. MI and GT are
+                    // both false in those cases, so the fcsel picks b — NEON's FMIN/FMAX would not.
                     fcmp_rr(&c->a, type, ar, br);
                     fcsel(&c->a, type, (int)dst, ar, br, op == EIR_OP_FMIN ? CC_MI : CC_GT);
                     return 0;
@@ -2650,15 +2972,14 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             }
 
-            /* --- select --- */
+            // --- select ---
             if (op == EIR_OP_SELECT) {
                 if (nsrc < 3)
                     return fail(c, "EIR select with too few operands");
-                /* The compare that produced this boolean may still own NZCV, in
-                 * which case its own condition selects directly and the trip out
-                 * to a GPR and back — the part of this that is on the critical
-                 * path — disappears. Nothing below writes NZCV, so the test can
-                 * stay this far from the fcsel/csel that reads it. */
+                // The compare that produced this boolean may still own NZCV, in which case its own
+                // condition selects directly and the trip out to a GPR and back — the part of this on the
+                // critical path — disappears. Nothing below writes NZCV, so the test can stay this far from
+                // the fcsel/csel that reads it.
                 int scc = CC_NE;
                 if (!src[0].is_imm && (int)src[0].reg == fuse_reg) {
                     scc = fuse_cc;
@@ -2672,7 +2993,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     int tr = (int)src[1].reg, fr = (int)src[2].reg;
                     if ((!src[1].is_imm && src[1].reg >= NVEC) || (!src[2].is_imm && src[2].reg >= NVEC))
                         return fail(c, "EIR VEC register index exceeds the a64 backend budget");
-                    /* The pooled constant loads below do not touch NZCV. */
+                    // The pooled constant loads below do not touch NZCV.
                     if (src[1].is_imm)
                         tr = fp_const_reg(c, S0X, src[1].fbits, is32);
                     if (src[2].is_imm)
@@ -2704,7 +3025,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             }
 
-            /* --- casts / conversions --- */
+            // --- casts / conversions ---
             switch (op) {
                 case EIR_OP_SEXT: {
                     int r = int_result_reg(c, dst);
@@ -2756,7 +3077,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     } else if (src[0].reg >= NVEC) {
                         return fail(c, "EIR VEC register index exceeds the a64 backend budget");
                     }
-                    fp1(&c->a, FP_S, FP1_FCVT_D, (int)dst, sx); /* fcvt Dd, Sn */
+                    fp1(&c->a, FP_S, FP1_FCVT_D, (int)dst, sx); // fcvt Dd, Sn
                     return 0;
                 }
                 case EIR_OP_FPTRUNC: {
@@ -2766,7 +3087,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     } else if (src[0].reg >= NVEC) {
                         return fail(c, "EIR VEC register index exceeds the a64 backend budget");
                     }
-                    fp1(&c->a, FP_D, FP1_FCVT_S, (int)dst, sx); /* fcvt Sd, Dn */
+                    fp1(&c->a, FP_D, FP1_FCVT_S, (int)dst, sx); // fcvt Sd, Dn
                     return 0;
                 }
                 case EIR_OP_SITOFP:
@@ -2779,8 +3100,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                         sext_reg(c, S0G, abits);
                     else
                         zext_reg(c, S0G, abits);
-                    /* scvtf/ucvtf from the full 64-bit value, then narrow —
-                     * the interpreter converts (double)sext/zext, same order. */
+                    // scvtf/ucvtf from the full 64-bit value, then narrow — the interpreter converts
+                    // (double)sext/zext, same order.
                     fpint(&c->a, 1, FP_D, 0, op == EIR_OP_SITOFP ? 2 : 3, (int)dst, S0G);
                     if (rty == EIR_T_F32)
                         fp1(&c->a, FP_D, FP1_FCVT_S, (int)dst, (int)dst);
@@ -2804,10 +3125,9 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     int r = int_result_reg(c, dst);
                     if (c->failed)
                         return -1;
-                    /* FPTOSI of an i32-or-narrower result converts at 32 bits so
-                     * an out-of-range input saturates to the 0x80000000 integer
-                     * indefinite; FPTOUI (and 64-bit FPTOSI) keeps the 64-bit
-                     * width, exactly as the x64 backend selects cvttsd2si. */
+                    // FPTOSI of an i32-or-narrower result converts at 32 bits so an out-of-range input
+                    // saturates to the 0x80000000 integer indefinite; FPTOUI (and 64-bit FPTOSI) keeps the
+                    // 64-bit width, exactly as the x64 backend selects cvttsd2si.
                     emit_fp_to_int_x86(c, (op == EIR_OP_FPTOSI && wbits <= 32) ? 0 : 1, r);
                     mask_reg(c, r, wbits);
                     return 0;
@@ -2817,7 +3137,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                         if (src[0].is_imm) {
                             set_fp_const(c, (int)dst, src[0].ival, rty == EIR_T_F32);
                         } else {
-                            /* FMOV reads any GPR, so the source needs no copy. */
+                            // FMOV reads any GPR, so the source needs no copy.
                             int sp = int_operand(c, src[0].reg, S0G);
                             if (c->failed)
                                 return -1;
@@ -2847,30 +3167,20 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     return 0;
                 }
                 case EIR_OP_GEP: {
-                    /* Sum every operand, then mask — the interpreter's
-                     * `a += iv[k]` followed by `& width_mask`.
-                     *
-                     * This is the hottest integer op in the backend: an oidos
-                     * inner loop is three of these per iteration feeding three
-                     * `ldr q`, and each one sits on the load's critical path.
-                     * So it avoids emitting anything it can skip:
-                     *
-                     *  - the pinned base and a zero immediate contribute 0 and
-                     *    are dropped, rather than materialized and added;
-                     *  - the first surviving operand initializes the
-                     *    accumulator instead of being added to a zeroed one;
-                     *  - a 32-bit result accumulates in W, whose implicit
-                     *    zero-extend *is* the mask, so no UBFX is needed;
-                     *  - the accumulator is the destination register when no
-                     *    later source reads that register (accumulating in
-                     *    scratch would otherwise clobber a live source), so
-                     *    there is no closing MOV;
-                     *  - and a sum this block already has in a register is
-                     *    reused, leaving only the difference of the constant
-                     *    tails to add (see Ctx::gep). */
+                    // Sum every operand, then mask — the interpreter's `a += iv[k]` followed by
+                    // `& width_mask`.
+                    //
+                    // The hottest integer op in the backend: an oidos inner loop is three of these per
+                    // iteration feeding three `ldr q`, each on the load's critical path. So it avoids
+                    // emitting anything it can skip: the pinned base and a zero immediate contribute 0 and
+                    // are dropped; the first surviving operand initializes the accumulator rather than
+                    // being added to a zeroed one; a 32-bit result accumulates in W, whose implicit
+                    // zero-extend *is* the mask; the accumulator is the destination register when no later
+                    // source reads it (accumulating in scratch would clobber a live source), so there is no
+                    // closing MOV; and a sum this block already has in a register is reused, leaving only
+                    // the difference of the constant tails to add (see Ctx::gep).
                     int sf = wbits > 32;
-                    /* The key: which operands survive, and what the constants
-                     * they contribute add up to. */
+                    // The key: which operands survive, and what the constants they contribute add up to.
                     unsigned nk = 0, key[4];
                     int64_t ksum = 0;
                     int keyable = wbits == 32;
@@ -2900,26 +3210,22 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                         hit = 0;
                     if (hit) {
                         unsigned from = c->gep.dst;
-                        /* This result is `from + delta`, so if `from` aliases
-                         * the block's flat pointer then so does this, one delta
-                         * further along — which is how a whole chain of
-                         * addresses down an array ends up sharing one pointer.
-                         * Read before int_result_reg, which clears dst's own
-                         * entry, and before the operand read, which cannot
-                         * change it. */
+                        // This result is `from + delta`, so if `from` aliases the block's flat pointer then
+                        // so does this, one delta further along — how a whole chain of addresses down an
+                        // array ends up sharing one pointer. Read before int_result_reg, which clears dst's
+                        // own entry, and before the operand read, which cannot change it.
                         int alias = from < 16 && c->foff[from].live;
                         int64_t alias_off = alias ? c->foff[from].off + delta : 0;
-                        int r2 = int_result_reg(c, dst); /* kills the entry */
+                        int r2 = int_result_reg(c, dst); // kills the entry
                         if (c->failed)
                             return -1;
                         int fp = int_operand(c, from, S0G);
                         if (c->failed)
                             return -1;
                         if (delta)
-                            addsub_imm(&c->a, 0, delta < 0, 0, r2, fp,
-                                       (uint32_t)(delta < 0 ? -delta : delta), 0);
+                            addsub_imm(&c->a, 0, delta < 0, 0, r2, fp, (uint32_t)(delta < 0 ? -delta : delta), 0);
                         else
-                            mov_rr(&c->a, 1, r2, fp); /* already a clean 32-bit sum */
+                            mov_rr(&c->a, 1, r2, fp); // already a clean 32-bit sum
                         if (alias && dst < 16) {
                             c->foff[dst].live = 1;
                             c->foff[dst].off = alias_off;
@@ -2934,17 +3240,15 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                         if (src[k].is_imm || src[k].is_base || src[k].reg == c->base_idx)
                             continue;
                         if ((int)src[k].reg == r)
-                            acc = S0G; /* r is read after the first slot — stay off it */
+                            acc = S0G; // r is read after the first slot — stay off it
                     }
-                    /* `run` is the register holding the running sum, which is
-                     * the first operand itself until something has to be added
-                     * to it — so a one-operand GEP emits nothing at all, and a
-                     * two-operand one emits a single ADD rather than a copy
-                     * plus an ADD. */
+                    // `run` is the register holding the running sum, which is the first operand itself
+                    // until something has to be added to it — so a one-operand GEP emits nothing at all,
+                    // and a two-operand one emits a single ADD rather than a copy plus an ADD.
                     int run = -1, did_w = 0;
                     for (unsigned k = 0; k < nsrc; k++) {
                         if (src[k].is_base)
-                            continue; /* the pinned base contributes 0 */
+                            continue; // the pinned base contributes 0
                         if (src[k].is_imm) {
                             int64_t v = (int64_t)src[k].ival;
                             if (v == 0)
@@ -2981,18 +3285,17 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     if (run < 0) {
                         mov_ri(&c->a, acc, 0);
                     } else if (run != acc) {
-                        mov_rr(&c->a, 1, acc, run); /* single operand, copied whole */
+                        mov_rr(&c->a, 1, acc, run); // single operand, copied whole
                     }
-                    /* A W-form add already zeroed the top half, so it *is* the
-                     * 32-bit mask. Without one — a single operand copied whole,
-                     * or a narrower width — the mask is still owed. */
+                    // A W-form add already zeroed the top half, so it *is* the 32-bit mask. Without one — a
+                    // single operand copied whole, or a narrower width — the mask is still owed.
                     if (!(did_w && wbits == 32))
                         mask_reg(c, acc, wbits);
                     if (acc != r)
                         mov_rr(&c->a, 1, r, acc);
                 gep_done:
-                    /* Record the sum, unless it names a register it just wrote
-                     * — that entry would describe a value already gone. */
+                    // Record the sum, unless it names a register it just wrote — that entry would describe
+                    // a value already gone.
                     c->gep.live = 0;
                     if (keyable && dst != c->base_idx) {
                         for (unsigned i = 0; i < nk; i++)
@@ -3029,9 +3332,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (eir_type_class(rty) == EIR_RC_VEC) {
                 if (dst >= NVEC)
                     return fail(c, "load dst vec over budget");
-                /* 128-bit vectors load 16 bytes; f64/v2f32 load 8 and f32 loads
-                 * 4, both zeroing the rest of the register — matching the
-                 * interpreter's vhi = 0 on half-register loads. */
+                // 128-bit vectors load 16 bytes; f64/v2f32 load 8 and f32 loads 4, both zeroing the rest of
+                // the register — matching the interpreter's vhi = 0 on half-register loads.
                 int size, opc;
                 unsigned nb;
                 if (eir_type_is_vec(rty) && eir_vec_bits(rty) == 128) {
@@ -3051,16 +3353,15 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (nb == 0)
                 nb = 1;
             int size = (nb == 1) ? 0 : (nb == 2) ? 1 : (nb == 4) ? 2 : 3;
-            /* The address first: int_result_reg below can force a deferred GEP
-             * out, and doing that after the base register has been read would
-             * emit the ADD past its own use. */
+            // The address first: int_result_reg below can force a deferred GEP out, and doing that after
+            // the base register has been read would emit the ADD past its own use.
             mem_ref(c, has_base, has_base ? rs[1] : 0, disp, nb, &mr);
             if (c->failed)
                 return -1;
             int r = int_result_reg(c, dst);
             if (c->failed)
                 return -1;
-            mem_emit(c, size, 0, 1, r, &mr); /* ldrb/ldrh/ldr W/ldr X — all zero-extend */
+            mem_emit(c, size, 0, 1, r, &mr); // ldrb/ldrh/ldr W/ldr X — all zero-extend
             return 0;
         }
 
@@ -3102,9 +3403,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             unsigned baseidx = val_imm ? 0 : 1;
             int rvec = eir_type_class(vty) == EIR_RC_VEC;
-            /* Stage an immediate value BEFORE the address: the pooled load and
-             * mov_ri sequences use the value scratch, the address the address
-             * scratch, so neither clobbers the other. */
+            // Stage an immediate value BEFORE the address: the pooled load and mov_ri sequences use the
+            // value scratch, the address the address scratch, so neither clobbers the other.
             int vx = -1, vphys = -1;
             if (rvec) {
                 if (val_imm) {
@@ -3201,12 +3501,10 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     VFcmpPlan p;
                     vfcmp_plan(pred, &p);
                     if (p.constval >= 0) {
-                        /* FALSE -> all-zero, TRUE -> all-ones mask. The literal
-                         * load writes all 128 bits, so the half-register v2f32
-                         * form has to zero the upper half by hand: every other
-                         * packed lowering gets that from the Q=0 encoding, and
-                         * the interpreter builds its result from res = {0,0}
-                         * and only ever writes `lanes` lanes. */
+                        // FALSE -> all-zero, TRUE -> all-ones mask. The literal load writes all 128 bits,
+                        // so the half-register v2f32 form has to zero the upper half by hand: every other
+                        // packed lowering gets that from the Q=0 encoding, and the interpreter builds its
+                        // result from res = {0,0} and only ever writes `lanes` lanes.
                         JV128 v;
                         v.lo = p.constval ? ~(uint64_t)0 : 0;
                         v.hi = (eir_vec_bits(oty) == 64) ? 0 : v.lo;
@@ -3233,8 +3531,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     vmov(&c->a, Q, (int)dst, VC0);
                     return 0;
                 }
-                /* Packed icmp: general lane-wise evaluation through GPRs (a rare
-                 * op — the same shape the x64 backend uses). */
+                // Packed icmp: general lane-wise evaluation through GPRs (a rare op — the same shape the
+                // x64 backend uses).
                 if (rs[1] >= NVEC)
                     return fail(c, "vec cmp src over budget");
                 str_q_sp(&c->a, (int)rs[1], VTMP0_OFF);
@@ -3262,7 +3560,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     }
                     addsub_reg(&c->a, 1, 1, 1, ZR, S0G, S1G, 0, 0);
                     cset(&c->a, S0G, icmp_cc(pred));
-                    addsub_reg(&c->a, 1, 1, 0, S0G, ZR, S0G, 0, 0); /* neg: 1 -> all-ones */
+                    addsub_reg(&c->a, 1, 1, 0, S0G, ZR, S0G, 0, 0); // neg: 1 -> all-ones
                     if (ebits == 64)
                         str_x_sp(&c->a, S0G, VTMP2_OFF + off);
                     else
@@ -3279,7 +3577,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 int cc = emit_icmp_flags(c, pred, type_bits(oty), rs[1], b_imm, rs[2], iimm);
                 if (c->failed)
                     return -1;
-                cset(&c->a, r, cc); /* CSINC leaves NZCV alone */
+                cset(&c->a, r, cc); // CSINC leaves NZCV alone
                 c->nzcv_reg = (int)dst;
                 c->nzcv_cc = cc;
             } else {
@@ -3305,7 +3603,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (co->overrun || ci->overrun)
                 return fail(c, "EIR br ran past stream end");
             *is_term = 1;
-            if (emit && (uint32_t)t != blk + 1) /* fallthrough elision */
+            if (emit && (uint32_t)t != blk + 1) // fallthrough elision
                 emit_branch(c, BR_UNCOND, (uint32_t)t);
             return 1;
         }
@@ -3320,10 +3618,9 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (emit) {
                 if (rs[0] == c->base_idx)
                     return fail(c, "br_cond on the pinned mem-base register");
-                /* Not fused with a preceding compare the way select is: across the
-                 * whole corpus that fires exactly once, because emit_branch_pair
-                 * puts the block's phi moves between the compare and the branch.
-                 * One instruction is not worth a path CI cannot witness. */
+                // Not fused with a preceding compare the way select is: across the whole corpus that fires
+                // exactly once, because emit_branch_pair puts the block's phi moves between the compare and
+                // the branch. One instruction is not worth a path CI cannot witness.
                 materialize_bool_nzcv(c, S0G, 0, 0, rs[0]);
                 if (c->failed)
                     return -1;
@@ -3395,7 +3692,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 emit_branch_pair(c, cc, (uint32_t)t, (uint32_t)fl, blk);
                 return 1;
             }
-            /* ONE / UEQ: the OR of two condition codes, both branching to t. */
+            // ONE / UEQ: the OR of two condition codes, both branching to t.
             emit_branch(c, cc_a, (uint32_t)t);
             emit_branch(c, cc_b, (uint32_t)t);
             if ((uint32_t)fl != blk + 1)
@@ -3440,10 +3737,9 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 if (op == EIR_OP_RET) {
                     emit_branch(c, BR_UNCOND, RET_TARGET);
                 } else {
-                    /* UNREACHABLE and TRAP both halt loudly: UDF #0 is the
-                     * permanently-undefined encoding, so it raises SIGILL like
-                     * the x64 backend's ud2 — never a fall-through into the
-                     * next block. */
+                    // UNREACHABLE and TRAP both halt loudly: UDF #0 is the permanently-undefined encoding,
+                    // so it raises SIGILL like the x64 backend's ud2 — never a fall-through into the next
+                    // block.
                     e32(&c->a, 0x00000000u);
                 }
             }
@@ -3507,11 +3803,10 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             int vU = 0, vsize_hi = 0, vopc = 0;
             int rmode = round_op_for_callee(callee, &vU, &vsize_hi, &vopc);
             if (vec_call) {
-                /* Fast paths with bit-identical hardware forms: sqrt is the IEEE
-                 * correctly-rounded result libm returns, fabs is a sign-bit
-                 * clear, and floor/ceil/trunc/nearbyint/rint are FRINT modes.
-                 * These skip the save-all / call-out / restore-all sequence in
-                 * the precompute hot loops. */
+                // Fast paths with bit-identical hardware forms: sqrt is the IEEE correctly-rounded result
+                // libm returns, fabs is a sign-bit clear, and floor/ceil/trunc/nearbyint/rint are FRINT
+                // modes. These skip the save-all / call-out / restore-all sequence in the precompute hot
+                // loops.
                 if ((rty == EIR_T_V2F64 || rty == EIR_T_V4F32) && nsrc == 1 && has_result
                     && (callee == EIR_CALL_SQRT || callee == EIR_CALL_FABS || rmode >= 0)) {
                     if (rs[0] >= NVEC || (!arg[0].is_imm && arg[0].reg >= NVEC))
@@ -3522,16 +3817,15 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     if (arg[0].is_imm)
                         set_vec_const(c, S0X, arg[0].vbits);
                     if (callee == EIR_CALL_SQRT)
-                        simd2(&c->a, 1, 1, 2 | dbl, 0x1F, dx, sx); /* fsqrt */
+                        simd2(&c->a, 1, 1, 2 | dbl, 0x1F, dx, sx); // fsqrt
                     else if (callee == EIR_CALL_FABS)
-                        simd2(&c->a, 1, 0, 2 | dbl, 0x0F, dx, sx); /* fabs */
+                        simd2(&c->a, 1, 0, 2 | dbl, 0x0F, dx, sx); // fabs
                     else
                         simd2(&c->a, 1, vU, vsize_hi | dbl, vopc, dx, sx);
                     return 0;
                 }
-                /* Packed math callee: apply the scalar runtime lane by lane,
-                 * building the result in VTMP2 — the interpreter's per-lane
-                 * run_callee loop. */
+                // Packed math callee: apply the scalar runtime lane by lane, building the result in VTMP2 —
+                // the interpreter's per-lane run_callee loop.
                 unsigned lanes = eir_vec_lanes(rty);
                 unsigned ebits = type_bits(eir_vec_elem(rty));
                 unsigned esz = ebits / 8;
@@ -3545,7 +3839,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 str_q_sp(&c->a, S0X, VTMP2_OFF);
                 for (unsigned l = 0; l < lanes; l++) {
                     for (unsigned k = 0; k < 2; k++) {
-                        int xr = (int)k; /* v0 / v1 */
+                        int xr = (int)k; // v0 / v1
                         if (k < nsrc) {
                             if (arg[k].is_imm) {
                                 uint64_t lane_bits;
@@ -3568,10 +3862,10 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                                 }
                             }
                         } else {
-                            fpint(&c->a, 1, FP_D, 0, 7, xr, ZR); /* fmov Dk, xzr -> 0.0 */
+                            fpint(&c->a, 1, FP_D, 0, 7, xr, ZR); // fmov Dk, xzr -> 0.0
                         }
                     }
-                    mov_ri(&c->a, 0, callee); /* w0 = callee */
+                    mov_ri(&c->a, 0, callee); // w0 = callee
                     emit_call_abs(c, (void*)eir_jit_callee);
                     if (ebits == 32) {
                         fp1(&c->a, FP_D, FP1_FCVT_S, 0, 0);
@@ -3602,9 +3896,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     fp1(&c->a, type, rmode, dx, sx);
                 return 0;
             }
-            /* Save all pinned regs, marshal (callee, a, b), call, capture,
-             * restore. Arguments come from the saved copies so the d0/d1 setup
-             * cannot clobber a source. */
+            // Save all pinned regs, marshal (callee, a, b), call, capture, restore. Arguments come from the
+            // saved copies so the d0/d1 setup cannot clobber a source.
             emit_save_all(c);
             for (unsigned k = 0; k < 2; k++) {
                 int xr = (int)k;
@@ -3625,12 +3918,12 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                         }
                     }
                 } else {
-                    fpint(&c->a, 1, FP_D, 0, 7, xr, ZR); /* 0.0 */
+                    fpint(&c->a, 1, FP_D, 0, 7, xr, ZR); // 0.0
                 }
             }
             mov_ri(&c->a, 0, callee);
             emit_call_abs(c, (void*)eir_jit_callee);
-            fp1(&c->a, FP_D, FP1_FMOV, S0X, 0); /* capture the result in v16 */
+            fp1(&c->a, FP_D, FP1_FMOV, S0X, 0); // capture the result in v16
             emit_restore_all(c);
             if (has_result) {
                 unsigned dst = rs[0];
@@ -3661,30 +3954,29 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             int va = mem_addr(c, has_base, has_base ? rs[0] : 0, disp);
             if (c->failed)
                 return -1;
-            add_uxtw(&c->a, S2G, HB, va); /* host pointer; uxtw bounds the VA (issue #119) */
+            add_uxtw(&c->a, S2G, HB, va); // host pointer; uxtw bounds the VA (issue #119)
             uint8_t b = (uint8_t)(val & 0xff);
             uint64_t pat8 = 0;
             for (int i = 0; i < 8; i++)
                 pat8 |= (uint64_t)b << (8 * i);
             mov_ri(&c->a, S1G, pat8);
-            /* Large fills (Clinkster clears whole-song buffers, tens of MB) run
-             * a store loop; unrolling those emitted tens of MB of code. */
+            // Large fills (Clinkster clears whole-song buffers, tens of MB) run a store loop; unrolling
+            // those emitted tens of MB of code.
             if (len > 32) {
                 mov_ri(&c->a, S3G, len);
                 size_t loop = c->a.len;
-                /* Compared with the immediate form directly: emit_cmp_imm would
-                 * fall back to S1G for a wide value, and S1G holds the fill
-                 * pattern for the whole loop. */
+                // Compared with the immediate form directly: emit_cmp_imm would fall back to S1G for a wide
+                // value, and S1G holds the fill pattern for the whole loop.
                 addsub_imm(&c->a, 1, 1, 1, ZR, S3G, 8, 0);
-                size_t to_tail = hole(&c->a); /* b.lo tail */
+                size_t to_tail = hole(&c->a); // b.lo tail
                 ldst_post(&c->a, 3, 0, 0, S1G, S2G, 8);
                 addsub_imm(&c->a, 1, 1, 0, S3G, S3G, 8, 0);
                 e32(&c->a, enc_b((int32_t)((int64_t)loop - (int64_t)c->a.len) / 4));
                 patch_bcond(&c->a, to_tail, CC_LO);
-                size_t to_done = hole(&c->a); /* cbz count, done */
+                size_t to_done = hole(&c->a); // cbz count, done
                 size_t bloop = c->a.len;
                 ldst_post(&c->a, 0, 0, 0, S1G, S2G, 1);
-                addsub_imm(&c->a, 1, 1, 1, S3G, S3G, 1, 0); /* subs: sets flags */
+                addsub_imm(&c->a, 1, 1, 1, S3G, S3G, 1, 0); // subs: sets flags
                 e32(&c->a, enc_bcond((int32_t)((int64_t)bloop - (int64_t)c->a.len) / 4, CC_NE));
                 patch_cbz(&c->a, to_done, 1, 0, S3G);
                 return 0;
@@ -3714,8 +4006,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 align = 1;
             if (align & (align - 1))
                 return fail(c, "EIR alloca alignment is not a power of two");
-            /* sp = (g_alloca_sp - size) & ~(align-1); exhaustion traps (the
-             * interpreter hard-faults there; a fault beats silent corruption). */
+            // sp = (g_alloca_sp - size) & ~(align-1); exhaustion traps (the interpreter hard-faults there,
+            // and a fault beats silent corruption).
             mov_ri(&c->a, S1G, (uint64_t)(uintptr_t)&g_alloca_sp);
             ldst_uimm(&c->a, 3, 0, 1, S0G, S1G, 0);
             mov_ri(&c->a, S2G, size);
@@ -3725,9 +4017,9 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             ldst_uimm(&c->a, 3, 0, 0, S0G, S1G, 0);
             mov_ri(&c->a, S1G, (uint64_t)(uintptr_t)&g_alloca_limit);
             ldst_uimm(&c->a, 3, 0, 1, S2G, S1G, 0);
-            addsub_reg(&c->a, 1, 1, 1, ZR, S0G, S2G, 0, 0); /* cmp sp, limit */
-            size_t ok = hole(&c->a);                        /* b.hs ok */
-            e32(&c->a, 0x00000000u);                        /* udf #0: alloca arena exhausted */
+            addsub_reg(&c->a, 1, 1, 1, ZR, S0G, S2G, 0, 0); // cmp sp, limit
+            size_t ok = hole(&c->a);                        // b.hs ok
+            e32(&c->a, 0x00000000u);                        // udf #0: alloca arena exhausted
             patch_bcond(&c->a, ok, CC_HS);
             store_int_reg(c, rs[0], S0G);
             return 0;
@@ -3774,12 +4066,10 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (!emit)
                 return 0;
 
-            /* Spill the part of the file this callee's subtree can destroy,
-             * marshal the callee's parameter registers from the SAVED copies (so
-             * writes cannot clobber a yet-unread source), call, restore. The
-             * callee's prologue zeroes every non-parameter register — together
-             * this reproduces the interpreter's fresh-register-file-per-call
-             * semantics. */
+            // Spill the part of the file this callee's subtree can destroy, marshal the callee's parameter
+            // registers from the SAVED copies (so writes cannot clobber a yet-unread source), call,
+            // restore. The callee's prologue zeroes every non-parameter register — together this reproduces
+            // the interpreter's fresh-register-file-per-call semantics.
             add_call_edge(c, (uint32_t)fidx);
             unsigned save_ni, save_nv;
             call_save_counts(c, (uint32_t)fidx, &fe, arg_reg, arg_is_imm, nsrc, &save_ni, &save_nv);
@@ -3791,7 +4081,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 if (preg >= EIR_REG_MAX)
                     return fail(c, "EIR callee parameter register out of range");
                 if (preg == c->base_idx)
-                    continue; /* the pinned mem base rides in x28 */
+                    continue; // the pinned mem base rides in x28
                 if (eir_type_class(ptype) == EIR_RC_VEC) {
                     if (arg_is_imm[k])
                         return fail(c, "EIR immediate argument to a vector parameter");
@@ -3812,16 +4102,14 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 }
             }
             add_call_fixup(c, c->a.len, (uint32_t)fidx);
-            e32(&c->a, 0); /* bl <func fidx> */
+            e32(&c->a, 0); // bl <func fidx>
             emit_restore_n(c, save_ni, save_nv);
             return 0;
         }
 
         case EIR_FMT_SHUFFLE: {
-            /* shufflevector: per-result-lane source selection from src0 ++ src1.
-             * Both sources park in VTMP0/VTMP1 and the result is assembled lane
-             * by lane in VTMP2 (undef lanes stay 0, matching the interpreter's
-             * res = {0,0}). */
+            // shufflevector: per-result-lane source selection from src0 ++ src1. Undef lanes read 0,
+            // matching the interpreter's res = {0,0}.
             uint8_t stypes = cur_u8(co);
             EirType rty = (EirType)(stypes & 0xf);
             EirType sty = (EirType)(stypes >> 4);
@@ -3849,25 +4137,22 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (ebits == 0 || src_lanes == 0)
                 return fail(c, "EIR shuffle with a non-vector type");
             unsigned esz = ebits / 8;
-            /* One TBL does the whole permute. It replaces a frame bounce that
-             * cost ~14 memory ops per shuffle, every one of them a narrow store
-             * feeding a 128-bit load — a store-forwarding stall on every use.
-             * (The x64 backend grew shufpd/pshufd fast paths for exactly this,
-             * in exactly this Oidos loop; TBL covers those cases and the undef
-             * ones too, because an out-of-range index byte reads as 0, which is
-             * the interpreter's res = {0,0} for an undef lane.)
-             *
-             * The index vector needs one byte per result byte, so it only
-             * encodes while the result is at most 16 bytes and lanes are at most
-             * 8 bytes — always true of an EIR vector type. Anything else, and
-             * any selector naming a source that was not passed, is a serializer
-             * bug and must not be lowered to something plausible. */
+            // One TBL does the whole permute, replacing a frame bounce that cost ~14 memory ops per
+            // shuffle, every one a narrow store feeding a 128-bit load — a store-forwarding stall on every
+            // use. (The x64 backend grew shufpd/pshufd fast paths for exactly this, in exactly this Oidos
+            // loop; TBL covers those cases and the undef ones too, because an out-of-range index byte reads
+            // as 0, the interpreter's res = {0,0} for an undef lane.)
+            //
+            // The index vector needs one byte per result byte, so it only encodes while the result is at
+            // most 16 bytes and lanes are at most 8 — always true of an EIR vector type. Anything else, and
+            // any selector naming a source that was not passed, is a serializer bug and must not be lowered
+            // to something plausible.
             if (esz > 8 || nlanes * esz > 16)
                 return fail(c, "EIR shuffle result does not fit a 16-byte permute");
             if (!has_src1 && shuffle_permute(c, (unsigned)nlanes, esz, sel, (int)rs[0], (int)rs[1]))
                 return 0;
             uint8_t ib[16];
-            memset(ib, 0xFF, sizeof(ib)); /* every byte not selected reads 0 */
+            memset(ib, 0xFF, sizeof(ib)); // every byte not selected reads 0
             for (uint64_t l = 0; l < nlanes; l++) {
                 if (sel[l] == EIR_SHUF_UNDEF)
                     continue;
@@ -3875,18 +4160,18 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     return fail(c, "EIR shuffle selector names a source operand that is not present");
                 unsigned sbase = (unsigned)((sel[l] < src_lanes ? sel[l] : sel[l] - src_lanes) * esz);
                 if (sel[l] >= src_lanes)
-                    sbase += 16; /* the second table register */
+                    sbase += 16; // the second table register
                 for (unsigned b = 0; b < esz; b++)
                     ib[l * esz + b] = (uint8_t)(sbase + b);
             }
             JV128 idx;
             memcpy(&idx.lo, ib, 8);
             memcpy(&idx.hi, ib + 8, 8);
-            /* Pooled, so #87 keeps a hot loop's index vector resident and the
-             * shuffle collapses to the single TBL. */
+            // Pooled, so #87 keeps a hot loop's index vector resident and the shuffle collapses to the
+            // single TBL.
             int ir = vec_const_reg(c, VC0, idx);
             if (has_src1) {
-                /* A two-register table must name consecutive registers. */
+                // A two-register table must name consecutive registers.
                 vmov(&c->a, 1, S0X, (int)rs[1]);
                 vmov(&c->a, 1, S1X, (int)rs[2]);
                 vtbl(&c->a, 1, (int)rs[0], S0X, ir);
@@ -3897,9 +4182,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
         }
 
         case EIR_FMT_INSERTELT: {
-            /* insertelement: one scalar into a lane of a base vector. Wire order
-             * — regs: dst [, base] [, elt]; imms: [base v128 idx], lane,
-             * [elt scalar imm]. */
+            // insertelement: one scalar into a lane of a base vector. Wire order — regs: dst [, base]
+            // [, elt]; imms: [base v128 idx], lane, [elt scalar imm].
             uint8_t types = cur_u8(co);
             EirType ety = (EirType)(types >> 4);
             uint8_t flags = cur_u8(co);
@@ -3942,15 +4226,14 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return fail(c, "EIR insertelt lane out of range");
             if (rs[0] >= NVEC)
                 return fail(c, "insertelt dst over budget");
-            /* Fast path: 64-bit lane insert with both operands already in vector
-             * registers — one INS instead of the frame round trip below. This is
-             * the shape the x87 register-pair emulation emits on every push. */
+            // Fast path: 64-bit lane insert with both operands already in vector registers — one INS
+            // instead of the frame round trip below. This is the shape the x87 register-pair emulation
+            // emits on every push.
             if (!base_imm && !elt_imm && ebits == 64 && eir_type_class(ety) == EIR_RC_VEC && rs[1] < NVEC
                 && rs[2] < NVEC) {
                 int dst = (int)rs[0], base = (int)rs[1], elt = (int)rs[2];
-                /* Materializing base in dst first would clobber the element when
-                 * dst aliases elt (and not base) — leave that to the generic
-                 * path. */
+                // Materializing base in dst first would clobber the element when dst aliases elt (and not
+                // base) — leave that to the generic path.
                 if (dst == base || dst != elt) {
                     vmov(&c->a, 1, dst, base);
                     ins_d(&c->a, dst, (unsigned)lane, elt, 0);
@@ -3985,9 +4268,9 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     if (er >= NVEC)
                         return fail(c, "insertelt elt over budget");
                     if (ety == EIR_T_F32)
-                        umov(&c->a, 0, 4, S0G, (int)er); /* umov Wd, Vn.S[0] */
+                        umov(&c->a, 0, 4, S0G, (int)er); // umov Wd, Vn.S[0]
                     else
-                        umov(&c->a, 1, 8, S0G, (int)er); /* umov Xd, Vn.D[0] */
+                        umov(&c->a, 1, 8, S0G, (int)er); // umov Xd, Vn.D[0]
                 } else {
                     load_int_reg(c, S0G, er);
                     if (c->failed)
@@ -4029,9 +4312,9 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (eir_type_class(ety) == EIR_RC_VEC) {
                 if (rs[0] >= NVEC)
                     return fail(c, "extractelt dst over budget");
-                /* The destination's value IS the scalar, so zeroing the rest of
-                 * the register is observationally identical for type-correct EIR
-                 * (the same argument the x64 backend's movq/movd relies on). */
+                // The destination's value IS the scalar, so zeroing the rest of the register is
+                // observationally identical for type-correct EIR (the same argument the x64 backend's
+                // movq/movd relies on).
                 if (ety == EIR_T_F32)
                     fmov_w_to_s(&c->a, (int)rs[0], S0G);
                 else
@@ -4044,9 +4327,9 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
         }
 
         case EIR_FMT_SPILL: {
-            /* Register spill/reload: copies between a per-frame 16-byte slot and
-             * a register. The frame is per native call frame, so slots are
-             * private per call exactly like the interpreter's spill_lo/spill_hi. */
+            // Register spill/reload between a per-frame 16-byte slot and a register. The frame is per
+            // native call frame, so slots are private per call exactly like the interpreter's
+            // spill_lo/spill_hi.
             EirType ty = (EirType)(cur_u8(co) & 0xf);
             unsigned rs[1];
             read_regs(cr, 1, rs);
@@ -4055,8 +4338,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return fail(c, "EIR spill/reload ran past stream end");
             if (slot >= EIR_SPILL_SLOTS_MAX)
                 return fail(c, "EIR spill slot index out of range");
-            /* Recorded in the block pre-scan, consumed by the prologue's zeroing
-             * of the reloaded slots (issue #123). */
+            // Recorded in the block pre-scan, consumed by the prologue's zeroing of the reloaded slots
+            // (issue #123).
             if (op == EIR_OP_RELOAD && slot + 1 > c->nreload)
                 c->nreload = (unsigned)slot + 1;
             if (!emit)
@@ -4079,12 +4362,12 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                         return -1;
                     str_x_sp(&c->a, S0G, off);
                 }
-            } else { /* EIR_OP_RELOAD */
+            } else { // EIR_OP_RELOAD
                 if (is_vec) {
                     if (is_v128)
                         ldr_q_sp(&c->a, (int)r, off);
                     else
-                        ldr_d_sp(&c->a, (int)r, off); /* zeroes the high lane */
+                        ldr_d_sp(&c->a, (int)r, off); // zeroes the high lane
                 } else {
                     ldr_x_sp(&c->a, S0G, off);
                     store_int_reg(c, r, S0G);
@@ -4095,40 +4378,41 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
 
         case EIR_FMT_MOV:
         case EIR_FMT_MOV_IMM:
-            /* Phi moves are batched above (parallel copy) and never reach here. */
+            // Phi moves are batched above (parallel copy) and never reach here.
             return fail(c, "internal: phi move reached the main lowering switch");
     }
     return fail(c, "internal: unhandled EIR format in a64 backend");
 }
 
-/* ======================================================================== */
-/* Driver                                                                     */
-/* ======================================================================== */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// ============================================ Driver ============================================
+
 static int fits_signed(int64_t v, int bits) {
     int64_t lim = (int64_t)1 << (bits - 1);
     return v >= -lim && v < lim;
 }
 
-/* Emit one function end to end: prologue (frame, link-register and alloca-sp
- * save, zero the non-parameter register file, load the cached constants), all
- * blocks, epilogue. Run twice per function — see compile_function. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Emit one function end to end: prologue (frame, link-register and alloca-sp save, zero the non-parameter
+// register file, load the cached constants), all blocks, epilogue. Run twice per function — see
+// compile_function.
+
 static int emit_function(Ctx* c, const EirFuncEntry* fep, const int* int_param, const int* vec_param) {
     const EirFuncEntry fe = *fep;
     Asm* a = &c->a;
 
-    /* Prologue. Arguments arrive in their parameter registers, so nothing here
-     * may write a GPR/vector register below the budget other than the zeroing
-     * itself — the scratch registers (x16/x17) are outside the EIR file. */
-    addsub_imm(a, 1, 1, 0, 31, 31, FRAME_BYTES, 0); /* sub sp, sp, #FRAME_BYTES */
+    // Prologue. Arguments arrive in their parameter registers, so nothing here may write a GPR/vector
+    // register below the budget other than the zeroing itself — the scratch registers (x16/x17) are outside
+    // the EIR file.
+    addsub_imm(a, 1, 1, 0, 31, 31, FRAME_BYTES, 0); // sub sp, sp, #FRAME_BYTES
     str_x_sp(a, 30, LR_SAVE_OFF);
     if (c->has_alloca) {
         mov_ri(a, S1G, (uint64_t)(uintptr_t)&g_alloca_sp);
         ldst_uimm(a, 3, 0, 1, S0G, S1G, 0);
         str_x_sp(a, S0G, ALLOCA_SAVE_OFF);
     }
-    /* Zero only registers below this function's used counts: the stream never
-     * reads a register at or above them, so the interpreter's fresh-zero-file
-     * semantics are unobservable there. */
+    // Zero only registers below this function's used counts: the stream never reads a register at or above
+    // them, so the interpreter's fresh-zero-file semantics are unobservable there.
     unsigned zni = c->cur_int_regs < NINT ? c->cur_int_regs : NINT;
     unsigned znv = c->cur_vec_regs < NVEC ? c->cur_vec_regs : NVEC;
     for (unsigned i = 0; i < zni; i++)
@@ -4137,21 +4421,20 @@ static int emit_function(Ctx* c, const EirFuncEntry* fep, const int* int_param, 
     for (unsigned i = 0; i < znv; i++)
         if (!vec_param[i])
             vzero(a, (int)i);
-    /* Zero the spill slots this function RELOADs. `sub sp, sp, #FRAME_BYTES`
-     * leaves the slot area holding whatever the C stack had there, so an
-     * unpaired RELOAD would read it back into a guest register. The interpreter
-     * zeroes the same prefix, so the two engines agree (issue #123). */
+    // Zero the spill slots this function RELOADs. `sub sp, sp, #FRAME_BYTES` leaves the slot area holding
+    // whatever the C stack had there, so an unpaired RELOAD would read it back into a guest register. The
+    // interpreter zeroes the same prefix, so the two engines agree (issue #123).
     for (unsigned s = 0; s < c->nreload; s++) {
-        str_x_sp(a, 31, SPILL_OFF + (int32_t)s * 16); /* xzr */
+        str_x_sp(a, 31, SPILL_OFF + (int32_t)s * 16); // xzr
         str_x_sp(a, 31, SPILL_OFF + (int32_t)s * 16 + 8);
     }
     for (int i = 0; i < c->nkval; i++)
-        pool_ldr(c, 2, KREG_BASE + i, c->kval[i]); /* ldr q<20+i>, =constant */
+        pool_ldr(c, 2, KREG_BASE + i, c->kval[i]); // ldr q<20+i>, =constant
     for (int i = 0; i < c->nikval; i++) {
-        str_x_sp(a, IKREG_BASE + i, (int32_t)(IKSAVE_OFF + i * 8)); /* callee-saved */
+        str_x_sp(a, IKREG_BASE + i, (int32_t)(IKSAVE_OFF + i * 8)); // callee-saved
         mov_ri(a, IKREG_BASE + i, c->ikval[i]);
     }
-    str_x_sp(a, FPTR, FPTR_SAVE_OFF); /* callee-saved, and this frame reuses it */
+    str_x_sp(a, FPTR, FPTR_SAVE_OFF); // callee-saved, and this frame reuses it
 
     for (uint32_t b = 0; b < c->nblk; b++) {
         c->blk_code[b] = c->a.len;
@@ -4166,7 +4449,7 @@ static int emit_function(Ctx* c, const EirFuncEntry* fep, const int* int_param, 
             return -1;
     }
 
-    /* Epilogue. */
+    // Epilogue.
     c->epilogue_at = c->a.len;
     if (c->has_alloca) {
         mov_ri(a, S1G, (uint64_t)(uintptr_t)&g_alloca_sp);
@@ -4177,8 +4460,8 @@ static int emit_function(Ctx* c, const EirFuncEntry* fep, const int* int_param, 
         ldr_x_sp(a, IKREG_BASE + i, (int32_t)(IKSAVE_OFF + i * 8));
     ldr_x_sp(a, FPTR, FPTR_SAVE_OFF);
     ldr_x_sp(a, 30, LR_SAVE_OFF);
-    addsub_imm(a, 1, 0, 0, 31, 31, FRAME_BYTES, 0); /* add sp, sp, #FRAME_BYTES */
-    e32(a, 0xD65F03C0u);                            /* ret */
+    addsub_imm(a, 1, 0, 0, 31, 31, FRAME_BYTES, 0); // add sp, sp, #FRAME_BYTES
+    e32(a, 0xD65F03C0u);                            // ret
 
     if (a->oom)
         return fail(c, "code buffer OOM");
@@ -4187,24 +4470,22 @@ static int emit_function(Ctx* c, const EirFuncEntry* fep, const int* int_param, 
     return 0;
 }
 
-/* Compile one function into the module's shared code buffer, then patch its
- * intra-function branch fixups. `graph_only` stops after the scan walk, which
- * is how the module's call-graph pre-pass gets its edges.
- *
- * The body is emitted twice. The first pass exists only to learn which pooled
- * constants are worth keeping resident and how deeply each block is nested —
- * facts that are not available until the whole function has been walked, but
- * that the prologue (emitted first) has to act on. Its output is discarded by
- * rewinding the code buffer and the fixup lists; only the tally survives.
- *
- * With the module-wide `graph_only` pre-pass ahead of it that is three walks of
- * every body per module. They are not merged into one because the tally is
- * per-function state the next function overwrites, while the call graph has to
- * be complete before the first function is really emitted — keeping both would
- * mean retaining every function's tally at once. The cost does not justify it:
- * a whole compile of jingler, the largest fixture at 66 functions and 160 KB of
- * emitted code, is 1.3 ms, paid once per module against spills deleted from
- * every rendered sample. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Compile one function into the module's shared code buffer, then patch its intra-function branch fixups.
+// `graph_only` stops after the scan walk, which is how the module's call-graph pre-pass gets its edges.
+//
+// The body is emitted twice. The first pass exists only to learn which pooled constants are worth keeping
+// resident and how deeply each block is nested — facts unavailable until the whole function has been
+// walked, but that the prologue (emitted first) has to act on. Its output is discarded by rewinding the
+// code buffer and the fixup lists; only the tally survives.
+//
+// With the module-wide `graph_only` pre-pass ahead of it that is three walks of every body per module. They
+// are not merged because the tally is per-function state the next function overwrites, while the call graph
+// has to be complete before the first function is really emitted — keeping both would mean retaining every
+// function's tally at once. The cost does not justify it: a whole compile of jingler, the largest fixture
+// at 66 functions and 160 KB of emitted code, is 1.3 ms, paid once per module against spills deleted from
+// every rendered sample.
+
 static int compile_function(Ctx* c, uint32_t fi, int graph_only) {
     EirFuncEntry fe;
     memcpy(&fe, c->m->ftab + (size_t)fi * sizeof(fe), sizeof(fe));
@@ -4233,7 +4514,7 @@ static int compile_function(Ctx* c, uint32_t fi, int graph_only) {
     if (!c->bdepth || !c->bcalls)
         return fail(c, "out of memory (block depth table)");
 
-    /* Which EIR registers are parameters (pre-set by the caller; not zeroed). */
+    // Which EIR registers are parameters (pre-set by the caller; not zeroed).
     int int_param[EIR_REG_MAX] = { 0 };
     int vec_param[EIR_REG_MAX] = { 0 };
     for (unsigned k = 0; k < fe.param_count; k++) {
@@ -4243,7 +4524,7 @@ static int compile_function(Ctx* c, uint32_t fi, int graph_only) {
         if (preg >= EIR_REG_MAX)
             return fail(c, "parameter register out of range");
         if (preg == c->base_idx)
-            continue; /* mem base: pinned x28 */
+            continue; // mem base: pinned x28
         if (eir_type_class(ptype) == EIR_RC_VEC)
             vec_param[preg] = 1;
         else
@@ -4262,7 +4543,7 @@ static int compile_function(Ctx* c, uint32_t fi, int graph_only) {
     c->nfx = 0;
     c->scanning = 0;
     if (graph_only)
-        return 0; /* the pre-pass wanted only the call edges this walk recorded */
+        return 0; // the pre-pass wanted only the call edges this walk recorded
     select_const_cache(c);
 
     c->func_code[fi] = c->a.len;
@@ -4270,7 +4551,7 @@ static int compile_function(Ctx* c, uint32_t fi, int graph_only) {
         return -1;
     Asm* a = &c->a;
 
-    /* Patch this function's branch fixups. */
+    // Patch this function's branch fixups.
     for (size_t i = 0; i < c->nfx; i++) {
         size_t target = (c->fx[i].blk == RET_TARGET) ? c->epilogue_at : c->blk_code[c->fx[i].blk];
         int64_t words = ((int64_t)target - (int64_t)c->fx[i].at) / 4;
@@ -4287,13 +4568,15 @@ static int compile_function(Ctx* c, uint32_t fi, int graph_only) {
     return 0;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 int eir_jit_compile_module(const EirModule* m, EirJitModule* out, char* err, size_t errlen) {
     memset(out, 0, sizeof(*out));
     Ctx c;
     int rc;
     memset(&c, 0, sizeof(c));
     c.m = m;
-    c.base_idx = m->int_budget; /* the pinned mem-base register index */
+    c.base_idx = m->int_budget; // the pinned mem-base register index
     c.err = err;
     c.errlen = errlen;
 
@@ -4313,46 +4596,43 @@ int eir_jit_compile_module(const EirModule* m, EirJitModule* out, char* err, siz
         return -1;
     }
 
-    /* Host-ABI entry shim at offset 0: save the callee-saved state this backend
-     * touches (x28, the link register, and the low halves of v8..v15 — the only
-     * part of those AAPCS64 requires preserving), pin x28 to the flat-memory
-     * base, and call the module's entry function. */
+    // Host-ABI entry shim at offset 0: save the callee-saved state this backend touches (x28, the link
+    // register, and the low halves of v8..v15 — the only part of those AAPCS64 requires preserving), pin
+    // x28 to the flat-memory base, and call the module's entry function.
     Asm* a = &c.a;
     const int want_ftz = (m->flags & EIR_FLAG_FTZ) != 0;
-    addsub_imm(a, 1, 1, 0, 31, 31, 96, 0); /* sub sp, sp, #96 */
+    addsub_imm(a, 1, 1, 0, 31, 31, 96, 0); // sub sp, sp, #96
     str_x_sp(a, 30, 0);
     str_x_sp(a, HB, 8);
     for (int i = 0; i < 8; i++)
         str_d_sp(a, 8 + i, 16 + i * 8);
     if (want_ftz) {
-        /* Run the module with FPCR.FZ set (flush-to-zero), scoped to this call:
-         * the caller's FP environment is restored on the way out, so honoring
-         * the hint never leaks into the embedding process. */
-        e32(a, 0xD53B4400u | (uint32_t)S0G); /* mrs x16, fpcr */
+        // Run the module with FPCR.FZ set (flush-to-zero), scoped to this call: the caller's FP environment
+        // is restored on the way out, so honoring the hint never leaks into the embedding process.
+        e32(a, 0xD53B4400u | (uint32_t)S0G); // mrs x16, fpcr
         str_x_sp(a, S0G, 88);
-        mov_wide(a, 1, 2, S1G, 0x0100, 1);   /* movz x17, #0x100, lsl #16 (bit 24) */
-        logic_reg(a, 1, 1, S0G, S0G, S1G);   /* orr x16, x16, x17 */
-        e32(a, 0xD51B4400u | (uint32_t)S0G); /* msr fpcr, x16 */
+        mov_wide(a, 1, 2, S1G, 0x0100, 1);   // movz x17, #0x100, lsl #16 (bit 24)
+        logic_reg(a, 1, 1, S0G, S0G, S1G);   // orr x16, x16, x17
+        e32(a, 0xD51B4400u | (uint32_t)S0G); // msr fpcr, x16
     }
-    mov_rr(a, 1, HB, 0); /* x28 = membase (x0) */
+    mov_rr(a, 1, HB, 0); // x28 = membase (x0)
     add_call_fixup(&c, a->len, m->entry_func);
-    e32(a, 0); /* bl <entry function> */
+    e32(a, 0); // bl <entry function>
     if (want_ftz) {
         ldr_x_sp(a, S0G, 88);
-        e32(a, 0xD51B4400u | (uint32_t)S0G); /* msr fpcr, x16 */
+        e32(a, 0xD51B4400u | (uint32_t)S0G); // msr fpcr, x16
     }
     for (int i = 0; i < 8; i++)
         ldr_d_sp(a, 8 + i, 16 + i * 8);
     ldr_x_sp(a, HB, 8);
     ldr_x_sp(a, 30, 0);
-    addsub_imm(a, 1, 0, 0, 31, 31, 96, 0); /* add sp, sp, #96 */
-    e32(a, 0xD65F03C0u);                   /* ret */
+    addsub_imm(a, 1, 0, 0, 31, 31, 96, 0); // add sp, sp, #96
+    e32(a, 0xD65F03C0u);                   // ret
 
-    /* Pre-pass: walk every function once for its call edges alone, so each call
-     * site can be told what its callee's subtree actually clobbers. The walk is
-     * the ordinary scan pass with its output discarded, which costs a third
-     * emit per function at compile time — paid once per module, against spills
-     * deleted from every call site of every rendered sample. */
+    // Pre-pass: walk every function once for its call edges alone, so each call site can be told what its
+    // callee's subtree actually clobbers. The walk is the ordinary scan pass with its output discarded,
+    // costing a third emit per function at compile time — paid once per module, against spills deleted from
+    // every call site of every rendered sample.
     c.clob_int = (uint32_t*)calloc(m->func_count ? m->func_count : 1, sizeof(uint32_t));
     c.clob_vec = (uint32_t*)calloc(m->func_count ? m->func_count : 1, sizeof(uint32_t));
     if (!c.clob_int || !c.clob_vec) {
@@ -4376,7 +4656,7 @@ int eir_jit_compile_module(const EirModule* m, EirJitModule* out, char* err, siz
         goto fail_out;
     }
 
-    /* Patch internal-call fixups (cross-function bl). */
+    // Patch internal-call fixups (cross-function bl).
     for (size_t i = 0; i < c.ncfx; i++) {
         size_t target = c.func_code[c.cfx[i].func];
         int64_t words = ((int64_t)target - (int64_t)c.cfx[i].at) / 4;
@@ -4387,13 +4667,13 @@ int eir_jit_compile_module(const EirModule* m, EirJitModule* out, char* err, siz
         patch32(a, c.cfx[i].at, enc_bl((int32_t)words));
     }
 
-    /* End of the last function's code, before the pool alignment padding. */
+    // End of the last function's code, before the pool alignment padding.
     size_t funcs_end = a->len;
 
-    /* Append the constant pool (16-aligned, read-only data in the RX mapping)
-     * and patch every PC-relative literal load to its entry. */
+    // Append the constant pool (16-aligned, read-only data in the RX mapping) and patch every PC-relative
+    // literal load to its entry.
     while (a->len & 15)
-        e32(a, 0x00000000u); /* udf padding — never executed */
+        e32(a, 0x00000000u); // udf padding — never executed
     {
         size_t pool_base = a->len;
         for (size_t i = 0; i < c.npool; i++) {
@@ -4414,11 +4694,10 @@ int eir_jit_compile_module(const EirModule* m, EirJitModule* out, char* err, siz
         }
     }
 
-    /* Copy into an executable mapping. AArch64 cores fetch through an
-     * instruction cache that is not coherent with the data cache, so freshly
-     * written code MUST be flushed before it is branched to — on Apple silicon
-     * the write also has to go through a MAP_JIT mapping with the per-thread
-     * write-protect toggle off. */
+    // Copy into an executable mapping. AArch64 cores fetch through an instruction cache that is not
+    // coherent with the data cache, so freshly written code MUST be flushed before it is branched to — on
+    // Apple silicon the write also has to go through a MAP_JIT mapping with the per-thread write-protect
+    // toggle off.
     {
         long pg = sysconf(_SC_PAGESIZE);
         if (pg <= 0)
@@ -4455,10 +4734,9 @@ int eir_jit_compile_module(const EirModule* m, EirJitModule* out, char* err, siz
         out->entry = (void (*)(uint8_t*))code;
     }
 
-    /* Optional perf symbolization, mirroring the x64 backend: with
-     * EMBER_PERF_MAP=1 write the JIT symbol map perf(1) looks for at
-     * /tmp/perf-<pid>.map plus the raw code image for offline disassembly.
-     * Purely a post-emission record — it does not influence codegen. */
+    // Optional perf symbolization, mirroring the x64 backend: with EMBER_PERF_MAP=1 write the JIT symbol
+    // map perf(1) looks for at /tmp/perf-<pid>.map plus the raw code image for offline disassembly. Purely
+    // a post-emission record — it does not influence codegen.
     if (getenv("EMBER_PERF_MAP")) {
         char path[64];
         snprintf(path, sizeof(path), "/tmp/perf-%d.map", (int)getpid());
@@ -4495,9 +4773,8 @@ fail_out:
     if (!c.failed && err && err[0] == 0)
         snprintf(err, errlen, "compile failed");
 
-    /* One cleanup path for both outcomes: every allocation here is owned by the
-     * compile and freed either way, and a second copy of the list is how a new
-     * one gets freed on one path and leaked on the other. */
+    // One cleanup path for both outcomes: every allocation here is owned by the compile and freed either
+    // way, and a second copy of the list is how a new one gets freed on one path and leaked on the other.
 cleanup:
     free(c.a.buf);
     free(c.bstart);
@@ -4515,6 +4792,8 @@ cleanup:
     free(c.clob_vec);
     return rc;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 void eir_jit_module_free(EirJitModule* mod) {
     if (mod->code)

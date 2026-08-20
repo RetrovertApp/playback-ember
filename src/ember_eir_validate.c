@@ -1,28 +1,15 @@
-/*
- * ember_eir_validate.c — EIR round-trip decoder + validator.
- *
- * Reads a decompressed EIR section payload and decodes every instruction back
- * from the three byte streams using the shared spec in tools/ember_eir.h. The
- * decode is the round-trip proof: if the serializer and this decoder agree on
- * the wire format, every function's body is consumed exactly to its recorded
- * length, every branch target lands in range, every register field is within
- * its class budget, and every constant-pool index resolves. Any mismatch is a
- * hard error — the decoder never guesses past a malformed byte.
- *
- * This is the single implementation of the check set (ADR 0006 §2), and it is C
- * so the shipping player can link it. Where the C++ original threw out of
- * Cursor::u8() four call levels down, the C port threads a sticky failure flag
- * through VState: every reader and every check no-ops once it is set, so the
- * decode unwinds by falling through rather than by unwinding the stack. Loops
- * over file-derived counts must test it explicitly or a corrupt count spins.
- *
- * The verbose disassembly lives in tools/ember_eir_disasm.c and is reached only
- * through the EirDisasmSink table, so linking these checks alone does not pull
- * the text composition in.
- *
- * The CLI wrapper is tools/ember_eir_dump.c; the negative-path unit test that
- * feeds this deliberately-corrupted payloads is tests/test_eir_decode.cpp.
- */
+// EIR round-trip decoder + validator: decodes every instruction back from the three byte
+// streams per the shared spec in tools/ember_eir.h. Agreement between serializer and
+// decoder is the round-trip proof — bodies consume exactly to their recorded length,
+// branch targets land in range, register fields stay in class budget, pool indices
+// resolve. Any mismatch is a hard error; the decoder never guesses past a malformed byte.
+//
+// The single implementation of the check set (ADR 0006 §2), in C so the shipping player
+// can link it. Failure is a sticky flag in VState rather than an exception: every reader
+// and check no-ops once it is set, so the decode unwinds by falling through. Loops over
+// file-derived counts MUST test it explicitly or a corrupt count spins.
+//
+// CLI wrapper: tools/ember_eir_dump.c. Negative-path tests: tests/test_eir_decode.cpp.
 
 #include "ember_eir_validate.h"
 
@@ -35,10 +22,10 @@
 
 #include <zstd.h>
 
-/* ---- Failure plumbing ------------------------------------------------------
- * Same idiom as tools/ember_eir_interp.c: fill the caller's buffer, return -1.
- * The first failure wins, so the message names the byte that actually broke.
- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Failure plumbing, same idiom as tools/ember_eir_interp.c. The first failure wins, so
+// the message names the byte that actually broke.
+
 static int eir_fail(char* err, size_t errlen, const char* msg) {
     if (err && errlen) {
         strncpy(err, msg, errlen - 1);
@@ -47,38 +34,45 @@ static int eir_fail(char* err, size_t errlen, const char* msg) {
     return -1;
 }
 
-/* ---- Cursor over one of the three code streams ----------------------------- */
+// Cursor over one of the three code streams.
 typedef struct {
     const uint8_t* p;
     const uint8_t* end;
 } Cur;
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void cur_init(Cur* c, const uint8_t* base, uint32_t off, uint32_t len) {
     c->p = base + off;
     c->end = base + off + len;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int cur_at_end(const Cur* c) {
     return c->p >= c->end;
 }
 
 typedef struct {
-    uint8_t int_budget; /* only for the pinned-base exception; see reg_field_legal */
-    uint8_t int_regs;   /* this function's declared INT count — the real bound */
-    uint8_t vec_regs;   /* ditto for VEC */
+    uint8_t int_budget; // only for the pinned-base exception; see reg_field_legal
+    uint8_t int_regs;   // this function's declared INT count — the real bound
+    uint8_t vec_regs;   // ditto for VEC
     uint32_t v128_count;
     uint32_t f64_count;
     uint32_t f32_count;
     uint32_t bb_count;
-    uint32_t func_count; /* for internal-call target validation */
+    uint32_t func_count; // for internal-call target validation
     uint64_t instr_count;
-    uint32_t block_count; /* function entry starts block 0 */
-    uint64_t spill_ops;   /* FMT_SPILL instructions decoded */
+    uint32_t block_count; // function entry starts block 0
+    uint64_t spill_ops;   // FMT_SPILL instructions decoded
 
     const EirDisasmSink* dis;
     char* err;
     size_t errlen;
     int failed;
 } VState;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static void v_fail(VState* v, const char* msg) {
     if (v->failed)
@@ -87,7 +81,9 @@ static void v_fail(VState* v, const char* msg) {
     eir_fail(v->err, v->errlen, msg);
 }
 
-/* printf-style variant, for errors that name the offending value. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// printf-style variant, for errors that name the offending value.
+
 static void v_failf(VState* v, const char* fmt, ...) {
     if (v->failed)
         return;
@@ -100,6 +96,8 @@ static void v_failf(VState* v, const char* fmt, ...) {
     }
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint8_t v_u8(VState* v, Cur* c) {
     if (v->failed)
         return 0;
@@ -109,6 +107,8 @@ static uint8_t v_u8(VState* v, Cur* c) {
     }
     return *c->p++;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static uint64_t v_uleb(VState* v, Cur* c) {
     uint64_t r = 0;
@@ -129,6 +129,8 @@ static uint64_t v_uleb(VState* v, Cur* c) {
     return r;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int64_t v_sleb(VState* v, Cur* c) {
     int64_t r = 0;
     int shift = 0;
@@ -145,30 +147,28 @@ static int64_t v_sleb(VState* v, Cur* c) {
     return r;
 }
 
-/* The loosest bound any register field can pass, whatever its class: below this
- * function's declared INT or VEC count, or the pinned memory base.
- *
- * The bound is the FUNCTION's count, not the module budget, because that is what
- * the engines initialise. The x64 prologue zeroes only registers below
- * fe.int_regs / fe.vec_regs (ember_eir_jit.c, issue #76), so a module declaring
- * int_regs = 0 and naming r4 would read whatever the host left in that slot —
- * rdi, the flat-memory base pointer. The interpreter zeroes its whole file, so
- * the two engines disagree as well as leaking. The pinned base lives outside
- * int_regs by construction and is the one legal exception.
- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// The loosest bound any register field can pass, whatever its class.
+//
+// The bound is the FUNCTION's count, not the module budget, because that is what the
+// engines initialise: the x64 prologue zeroes only registers below fe.int_regs /
+// fe.vec_regs, so a module declaring int_regs = 0 and naming r4 would read whatever the
+// host left there (rdi, the flat-memory base). The interpreter zeroes its whole file, so
+// the engines would also disagree. The pinned base lives outside int_regs by construction
+// and is the one legal exception.
+
 static int reg_field_legal(const VState* v, unsigned r) {
     return r < v->int_regs || r < v->vec_regs || r == v->int_budget;
 }
 
-/* Read `n` packed 4-bit register ids (ceil(n/2) bytes) into `rs`. Validate each
- * is a legal encoding (see reg_field_legal above; 15 is reserved and never
- * emitted in v0). Per-class checks are applied by check_reg_class against each
- * field's known class.
- *
- * `n` is derived from file bytes and its arithmetic can underflow (an operand
- * count minus an immediate count), so it is bounded against the destination
- * BEFORE the read — that underflow is exactly the smash ADR 0006 records.
- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Read `n` packed 4-bit register ids (ceil(n/2) bytes) into `rs`, checking each against
+// reg_field_legal. Per-class checks come later from check_reg_class.
+//
+// `n` is file-derived and its arithmetic can underflow (operand count minus immediate
+// count), so it is bounded against the destination BEFORE the read — that underflow is
+// exactly the smash ADR 0006 records.
+
 static void read_regs(VState* v, Cur* c, unsigned n, unsigned* rs) {
     unsigned bytes, i, got = 0;
     if (v->failed)
@@ -194,6 +194,8 @@ static void read_regs(VState* v, Cur* c, unsigned n, unsigned* rs) {
         }
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void check_reg_class(VState* v, unsigned r, EirRegClass cls) {
     if (v->failed)
         return;
@@ -203,12 +205,17 @@ static void check_reg_class(VState* v, unsigned r, EirRegClass cls) {
         v_failf(v, "integer register %u exceeds the function's INT register count", r);
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void check_target(VState* v, uint64_t t) {
     if (v->failed)
         return;
     if (t >= v->bb_count)
         v_failf(v, "branch target %llu >= bb_count %u", (unsigned long long)t, v->bb_count);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void check_pool(VState* v, uint64_t idx, uint32_t count, const char* what) {
     if (v->failed)
         return;
@@ -216,9 +223,11 @@ static void check_pool(VState* v, uint64_t idx, uint32_t count, const char* what
         v_failf(v, "%s pool index out of range", what);
 }
 
-/* Decode one immediate of auxiliary type `aux`, validating pool indices. The
- * returned value is a pool index for a pool type and an int64_t bit pattern
- * otherwise — the disassembler re-reads EirInstr::imm_ty to tell them apart. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Decode one immediate of auxiliary type `aux`, validating pool indices. Returns a pool
+// index for a pool type and an int64_t bit pattern otherwise; the disassembler re-reads
+// EirInstr::imm_ty to tell them apart.
+
 static uint64_t decode_imm(VState* v, Cur* c, EirType aux) {
     uint64_t idx;
     if (eir_type_is_vec(aux)) {
@@ -239,6 +248,8 @@ static uint64_t decode_imm(VState* v, Cur* c, EirType aux) {
     return (uint64_t)v_sleb(v, c);
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static unsigned popcount8(uint8_t x) {
     unsigned n = 0;
     while (x) {
@@ -248,22 +259,21 @@ static unsigned popcount8(uint8_t x) {
     return n;
 }
 
-/* Split a packed types byte into its result and auxiliary halves. Six formats
- * encode their types this way; four of those also want the auxiliary type to
- * govern their immediates, so they set imm_ty from `aux` after the call.
- * FMT_BR_CMP deliberately does NOT use this — its high nibble carries the
- * EIR_BRCMP_IS_FCMP flag rather than a second type. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Split a packed types byte into result and auxiliary halves. FMT_BR_CMP deliberately
+// does NOT use this — its high nibble carries EIR_BRCMP_IS_FCMP, not a second type.
+
 static void decode_types(VState* v, Cur* co, EirType* rty, EirType* aux) {
     uint8_t types = v_u8(v, co);
     *rty = (EirType)(types & 0xf);
     *aux = (EirType)(types >> 4);
 }
 
-/* Common tail for the value-op-shaped formats (FMT_VAL, FMT_CALL,
- * FMT_CALL_INTERNAL): the source-operand count byte, its optional immediate
- * mask, and the operand-count arithmetic they share. `mask_err` is the format's
- * own wording for a mask that overruns the count — the three messages differ and
- * error text is a contract. Returns the register fields the operands imply. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Shared tail of FMT_VAL / FMT_CALL / FMT_CALL_INTERNAL: nsrc byte, optional immmask,
+// and the operand-count arithmetic. Returns the register field count the operands imply.
+// `mask_err` is per-format because the three messages differ and error text is a contract.
+
 static unsigned decode_nsrc(VState* v, Cur* co, EirInstr* ins, const char* mask_err) {
     uint8_t nsrcf = v_u8(v, co);
     uint8_t valid, immmask;
@@ -280,13 +290,12 @@ static unsigned decode_nsrc(VState* v, Cur* co, EirInstr* ins, const char* mask_
     return ins->nsrc - popcount8(immmask);
 }
 
-/* Decode a single instruction from the three streams (opcode + structural bytes
- * from `co`, packed registers from `cr`, LEB immediates/targets from `ci`),
- * advancing each cursor and updating the block count on terminators. Byte counts
- * are fully determined by the opcode and its structural bytes, so the streams
- * stay in lockstep. Validation failures set v->failed and every subsequent step
- * falls through, so a malformed instruction never emits a disassembly line.
- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Decode one instruction: opcode + structural bytes from `co`, packed registers from
+// `cr`, LEB immediates/targets from `ci`. Byte counts are fully determined by the opcode
+// and its structural bytes, so the streams stay in lockstep. A failure sets v->failed and
+// every later step falls through, so a malformed instruction never emits a disasm line.
+
 static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
     EirInstr ins;
     uint8_t opb, types;
@@ -312,21 +321,20 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             int is_cast;
             decode_types(v, co, &ins.rty, &ins.aux);
             ins.imm_ty = ins.aux;
-            nreg = 1 /*dst*/ + decode_nsrc(v, co, &ins, "immmask has bits set beyond the operand count");
+            nreg = 1 + decode_nsrc(v, co, &ins, "immmask has bits set beyond the operand count"); // +1 for dst
             read_regs(v, cr, nreg, ins.rs);
             check_reg_class(v, ins.rs[0], eir_type_class(ins.rty));
-            /* For casts the sole register source has the auxiliary (source) type
-             * class; check it. Non-cast value ops mix operand classes (e.g. a
-             * select's i1 condition alongside VEC values) so their sources keep
-             * only the generic 4-bit bound from read_regs. */
+            // A cast's sole register source has the auxiliary (source) type class. Non-cast
+            // value ops mix operand classes (a select's i1 condition beside VEC values), so
+            // their sources keep only the generic 4-bit bound from read_regs.
             is_cast
                 = (op == EIR_OP_SEXT || op == EIR_OP_ZEXT || op == EIR_OP_TRUNC || op == EIR_OP_FPEXT
                    || op == EIR_OP_FPTRUNC || op == EIR_OP_SITOFP || op == EIR_OP_UITOFP || op == EIR_OP_FPTOSI
                    || op == EIR_OP_FPTOUI || op == EIR_OP_BITCAST || op == EIR_OP_PTRTOINT || op == EIR_OP_INTTOPTR);
             if (is_cast && nreg >= 2)
                 check_reg_class(v, ins.rs[1], eir_type_class(ins.aux));
-            /* fmin/fmax (v4) are strictly binary over float scalars or float
-             * vectors — an integer or unary form would mean a mis-encoded fusion. */
+            // fmin/fmax are strictly binary over float scalars or vectors; an integer or
+            // unary form would mean a mis-encoded fusion.
             if (op == EIR_OP_FMIN || op == EIR_OP_FMAX) {
                 EirType et;
                 if (!v->failed && ins.nsrc != 2)
@@ -347,7 +355,7 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             read_regs(v, cr, nreg, ins.rs);
             check_reg_class(v, ins.rs[0], eir_type_class(ins.rty));
             if (ins.flags & EIR_STORE_HAS_BASE)
-                check_reg_class(v, ins.rs[1], EIR_RC_INT); /* address base is an integer register */
+                check_reg_class(v, ins.rs[1], EIR_RC_INT); // address base is an integer register
             ins.disp = v_sleb(v, ci);
             break;
         }
@@ -361,28 +369,28 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             nreg = (val_imm ? 0u : 1u) + ((ins.flags & EIR_STORE_HAS_BASE) ? 1u : 0u);
             read_regs(v, cr, nreg, ins.rs);
             if (!val_imm)
-                check_reg_class(v, ins.rs[0], eir_type_class(ins.rty)); /* stored value register */
+                check_reg_class(v, ins.rs[0], eir_type_class(ins.rty)); // stored value register
             baseidx = val_imm ? 0u : 1u;
             if (ins.flags & EIR_STORE_HAS_BASE)
-                check_reg_class(v, ins.rs[baseidx], EIR_RC_INT); /* address base */
+                check_reg_class(v, ins.rs[baseidx], EIR_RC_INT); // address base
             ins.disp = v_sleb(v, ci);
             if (val_imm)
                 ins.imm[0] = decode_imm(v, ci, ins.rty);
             break;
         }
         case EIR_FMT_CMP: {
-            decode_types(v, co, &ins.rty, &ins.aux); /* rty: i1, or a vector lane mask (v2) */
+            decode_types(v, co, &ins.rty, &ins.aux); // rty: i1, or a vector lane mask
             ins.imm_ty = ins.aux;
             ins.pred = v_u8(v, co);
             ins.flags = v_u8(v, co);
             nreg = 2 + ((ins.flags & EIR_CMP_B_IMM) ? 0u : 1u);
             read_regs(v, cr, nreg, ins.rs);
-            check_reg_class(v, ins.rs[0], eir_type_class(ins.rty)); /* dst: i1 (INT) or a VEC mask */
-            check_reg_class(v, ins.rs[1], eir_type_class(ins.aux)); /* lhs has the operand type */
+            check_reg_class(v, ins.rs[0], eir_type_class(ins.rty)); // dst: i1 (INT) or a VEC mask
+            check_reg_class(v, ins.rs[1], eir_type_class(ins.aux)); // lhs has the operand type
             if (ins.flags & EIR_CMP_B_IMM)
                 ins.imm[0] = decode_imm(v, ci, ins.aux);
             else
-                check_reg_class(v, ins.rs[2], eir_type_class(ins.aux)); /* rhs same */
+                check_reg_class(v, ins.rs[2], eir_type_class(ins.aux)); // rhs same
             break;
         }
         case EIR_FMT_BR: {
@@ -393,7 +401,7 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
         case EIR_FMT_BR_COND: {
             nreg = 1;
             read_regs(v, cr, nreg, ins.rs);
-            check_reg_class(v, ins.rs[0], EIR_RC_INT); /* i1 condition */
+            check_reg_class(v, ins.rs[0], EIR_RC_INT); // i1 condition
             ins.targets[0] = v_uleb(v, ci);
             ins.targets[1] = v_uleb(v, ci);
             check_target(v, ins.targets[0]);
@@ -409,11 +417,11 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             ins.flags = v_u8(v, co);
             nreg = 1 + ((ins.flags & EIR_CMP_B_IMM) ? 0u : 1u);
             read_regs(v, cr, nreg, ins.rs);
-            check_reg_class(v, ins.rs[0], eir_type_class(ins.aux)); /* lhs has the operand type */
+            check_reg_class(v, ins.rs[0], eir_type_class(ins.aux)); // lhs has the operand type
             if (ins.flags & EIR_CMP_B_IMM)
                 ins.imm[0] = decode_imm(v, ci, ins.aux);
             else
-                check_reg_class(v, ins.rs[1], eir_type_class(ins.aux)); /* rhs same */
+                check_reg_class(v, ins.rs[1], eir_type_class(ins.aux)); // rhs same
             ins.targets[0] = v_uleb(v, ci);
             ins.targets[1] = v_uleb(v, ci);
             check_target(v, ins.targets[0]);
@@ -425,15 +433,14 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             ins.aux = (EirType)(v_u8(v, co) & 0xf);
             nreg = 1;
             read_regs(v, cr, nreg, ins.rs);
-            check_reg_class(v, ins.rs[0], eir_type_class(ins.aux)); /* integer condition */
+            check_reg_class(v, ins.rs[0], eir_type_class(ins.aux)); // integer condition
             ncases = v_uleb(v, ci);
             ins.targets[0] = v_uleb(v, ci);
             check_target(v, ins.targets[0]);
             if (v->dis && !v->failed)
                 v->dis->instr(&ins);
-            /* ncases is file-derived and unbounded; the stream end is what caps
-             * it, so the loop must also stop on the first failure or a corrupt
-             * count spins here. */
+            // ncases is file-derived and capped only by the stream end, so the loop must
+            // also stop on the first failure or a corrupt count spins here.
             for (k = 0; k < ncases && !v->failed; k++) {
                 int64_t val = v_sleb(v, ci);
                 uint64_t tgt = v_uleb(v, ci);
@@ -458,16 +465,12 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
         case EIR_FMT_MOV_IMM: {
             decode_types(v, co, &ins.rty, &ins.aux);
             ins.imm_ty = ins.aux;
-            /* Both engines read the immediate's SOURCE from `aux` (v128 / f32 /
-             * f64 pool, else a masked sleb) but decide what to DO with it from
-             * `rty`, and nothing ties the two. Every mismatch is a divergence:
-             * `rty=i32, aux=f64` lands a raw pool word in a GPR on x64 where the
-             * interpreter yields 0, and same-class pairs are no better —
-             * `rty=f64, aux=v4f32` leaves the interpreter's `dimm` at 0
-             * (ember_eir_interp.c reads only the branch matching `aux`) while the
-             * JIT materialises the real v128 word. Requiring the two to be the
-             * SAME type is what closes the class; the serializer's sole MOV_IMM
-             * site already emits `aux == rty` for every constant it encodes. */
+            // Both engines read the immediate's SOURCE from `aux` but decide what to DO
+            // with it from `rty`, and nothing ties the two, so every mismatch diverges:
+            // `rty=i32, aux=f64` lands a raw pool word in a GPR on x64 where the
+            // interpreter yields 0, and same-class pairs are no better. Requiring the two
+            // to be the SAME type closes the class; the serializer's sole MOV_IMM site
+            // already emits `aux == rty`.
             if (!v->failed && ins.rty != ins.aux) {
                 v_fail(v, "mov_imm result type and immediate type differ");
                 return;
@@ -487,7 +490,7 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
                    + decode_nsrc(v, co, &ins, "call immmask has bits set beyond the argument count");
             read_regs(v, cr, nreg, ins.rs);
             if (ins.has_result)
-                check_reg_class(v, ins.rs[0], eir_type_class(ins.rty)); /* result register */
+                check_reg_class(v, ins.rs[0], eir_type_class(ins.rty)); // result register
             for (i = 0; i < ins.nsrc && !v->failed; i++)
                 if (ins.immmask & (1u << i))
                     ins.imm[i] = decode_imm(v, ci, ins.rty);
@@ -498,13 +501,12 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             nreg = (ins.flags & EIR_STORE_HAS_BASE) ? 1u : 0u;
             read_regs(v, cr, nreg, ins.rs);
             if (ins.flags & EIR_STORE_HAS_BASE)
-                check_reg_class(v, ins.rs[0], EIR_RC_INT); /* address base */
+                check_reg_class(v, ins.rs[0], EIR_RC_INT); // address base
             ins.disp = v_sleb(v, ci);
             ins.memset_val = v_sleb(v, ci);
             ins.memset_len = v_uleb(v, ci);
             if (!v->failed && ins.memset_len > EIR_MAX_MEMSET_LEN) {
-                v_failf(v, "memset length %llu exceeds the addressable window",
-                        (unsigned long long)ins.memset_len);
+                v_failf(v, "memset length %llu exceeds the addressable window", (unsigned long long)ins.memset_len);
                 return;
             }
             break;
@@ -512,12 +514,11 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
         case EIR_FMT_ALLOCA: {
             nreg = 1;
             read_regs(v, cr, nreg, ins.rs);
-            check_reg_class(v, ins.rs[0], EIR_RC_INT); /* result is a pointer */
+            check_reg_class(v, ins.rs[0], EIR_RC_INT); // result is a pointer
             ins.alloca_size = v_uleb(v, ci);
             ins.alloca_align = v_uleb(v, ci);
             if (!v->failed && ins.alloca_size > EIR_MAX_ALLOCA_SIZE) {
-                v_failf(v, "alloca size %llu exceeds the alloca arena",
-                        (unsigned long long)ins.alloca_size);
+                v_failf(v, "alloca size %llu exceeds the alloca arena", (unsigned long long)ins.alloca_size);
                 return;
             }
             break;
@@ -525,12 +526,11 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
         case EIR_FMT_CALL_INTERNAL: {
             unsigned nsrc_regs;
             ins.rty = (EirType)(v_u8(v, co) & 0xf);
-            ins.imm_ty = EIR_T_I64; /* internal-call imm args are always integer */
+            ins.imm_ty = EIR_T_I64; // internal-call imm args are always integer
             nsrc_regs = decode_nsrc(v, co, &ins, "internal-call immmask has bits set beyond the argument count");
             ins.has_result = ins.rty != EIR_T_VOID;
-            /* v1 supports only void internal calls (the serializer and interpreter
-             * both hard-error a non-void one); reject it here too so the round-trip
-             * validator is a full backstop for that restriction. */
+            // Only void internal calls are supported; the serializer and interpreter both
+            // hard-error a non-void one, so reject it here too as a full backstop.
             if (!v->failed && ins.has_result) {
                 v_fail(v, "non-void internal call is not supported in EIR v1");
                 return;
@@ -568,7 +568,7 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             max_sel = ((ins.flags & EIR_SHUF_HAS_SRC1) ? 2u : 1u) * eir_vec_lanes(ins.aux);
             if (v->dis && !v->failed)
                 v->dis->instr(&ins);
-            /* nlanes, like ncases above, is capped only by the stream end. */
+            // nlanes, like ncases above, is capped only by the stream end.
             for (k = 0; k < nlanes && !v->failed; k++) {
                 uint64_t sel = v_uleb(v, ci);
                 if (!v->failed && sel != EIR_SHUF_UNDEF && sel >= max_sel) {
@@ -592,14 +592,13 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             ins.flags = v_u8(v, co);
             nreg = 1 + ((ins.flags & EIR_INS_BASE_IMM) ? 0u : 1u) + ((ins.flags & EIR_INS_ELT_IMM) ? 0u : 1u);
             read_regs(v, cr, nreg, ins.rs);
-            check_reg_class(v, ins.rs[0], EIR_RC_VEC); /* dst vector */
+            check_reg_class(v, ins.rs[0], EIR_RC_VEC); // dst vector
             reg_i = 1;
             if (!(ins.flags & EIR_INS_BASE_IMM))
-                check_reg_class(v, ins.rs[reg_i++], EIR_RC_VEC); /* base vector */
+                check_reg_class(v, ins.rs[reg_i++], EIR_RC_VEC); // base vector
             if (ins.flags & EIR_INS_BASE_IMM)
-                /* rty is vector (checked above), so this is decode_imm's v128-pool
-                 * branch — go through it rather than keeping a second copy of the
-                 * bound. The index is validated, not printed. */
+                // rty is vector (checked above), so this takes decode_imm's v128-pool
+                // branch; going through it avoids a second copy of the bound.
                 (void)decode_imm(v, ci, ins.rty);
             ins.lane = v_uleb(v, ci);
             if (!v->failed && ins.lane >= eir_vec_lanes(ins.rty)) {
@@ -609,19 +608,19 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             if (ins.flags & EIR_INS_ELT_IMM)
                 (void)decode_imm(v, ci, ins.aux);
             else
-                check_reg_class(v, ins.rs[reg_i++], eir_type_class(ins.aux)); /* scalar element */
+                check_reg_class(v, ins.rs[reg_i++], eir_type_class(ins.aux)); // scalar element
             break;
         }
         case EIR_FMT_EXTRACTELT: {
-            decode_types(v, co, &ins.rty, &ins.aux); /* rty: scalar element, aux: source vector */
+            decode_types(v, co, &ins.rty, &ins.aux); // rty: scalar element, aux: source vector
             if (!v->failed && !eir_type_is_vec(ins.aux)) {
                 v_fail(v, "extractelt source is not a vector type");
                 return;
             }
             nreg = 2;
             read_regs(v, cr, nreg, ins.rs);
-            check_reg_class(v, ins.rs[0], eir_type_class(ins.rty)); /* scalar dst */
-            check_reg_class(v, ins.rs[1], EIR_RC_VEC);              /* vector source */
+            check_reg_class(v, ins.rs[0], eir_type_class(ins.rty)); // scalar dst
+            check_reg_class(v, ins.rs[1], EIR_RC_VEC);              // vector source
             ins.lane = v_uleb(v, ci);
             if (!v->failed && ins.lane >= eir_vec_lanes(ins.aux)) {
                 v_fail(v, "extractelt lane index out of range");
@@ -630,9 +629,8 @@ static void decode_instr(VState* v, Cur* co, Cur* cr, Cur* ci) {
             break;
         }
         case EIR_FMT_SPILL: {
-            /* Register spill/reload (v3): type byte (class + width), one register,
-             * a per-function slot index. The register must be legal for its class;
-             * the slot must fit the interpreter's per-frame spill area. */
+            // Type byte (class + width), one register, a per-function slot index. The
+            // slot must fit the interpreter's per-frame spill area.
             ins.rty = (EirType)(v_u8(v, co) & 0xf);
             v->spill_ops++;
             nreg = 1;
@@ -658,10 +656,12 @@ terminator:
     if (v->failed)
         return;
     if (eir_op_is_terminator(op) && !cur_at_end(co))
-        v->block_count++; /* a new block begins after every non-final terminator */
+        v->block_count++; // a new block begins after every non-final terminator
 }
 
-/* ---- Container: find + decompress the EIR section -------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Find and decompress the EIR section out of an .emr container.
+
 uint8_t* eir_extract_payload(const uint8_t* file, size_t n, size_t* payload_size, uint32_t* eir_on_disk, char* err,
                              size_t errlen) {
     Ember_FileHeader hdr;
@@ -733,7 +733,7 @@ uint8_t* eir_extract_payload(const uint8_t* file, size_t n, size_t* payload_size
             return NULL;
         }
 
-        /* Strip Ember_EirHeader — the validator decodes the wire format only. */
+        // Strip Ember_EirHeader — the validator decodes the wire format only.
         if (size < sizeof(eh)) {
             free(buf);
             eir_fail(err, errlen, "EIR section too small for its header");
@@ -756,6 +756,8 @@ uint8_t* eir_extract_payload(const uint8_t* file, size_t n, size_t* payload_size
     return NULL;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 int eir_validate_payload(const uint8_t* pay, size_t pay_size, const EirDisasmSink* dis, char* err, size_t errlen,
                          EirValidateSummary* out) {
     EirSectionHeader h;
@@ -765,11 +767,9 @@ int eir_validate_payload(const uint8_t* pay, size_t pay_size, const EirDisasmSin
     uint64_t total_instrs = 0, total_blocks = 0, total_spill_ops = 0;
     uint32_t fi;
 
-    /* The C++ struct zeroed itself with in-class initializers; a plain C struct
-     * does not, and this function never writes eir_on_disk (only the container
-     * path knows it). Zero here so "all fields 0 on failure" and "eir_on_disk is
-     * 0 if not from a container" stay true for a caller that did not zero it —
-     * the player becomes exactly such a caller in #111. */
+    // This function never writes eir_on_disk (only the container path knows it), so zero
+    // the whole summary to keep "all fields 0 on failure" and "eir_on_disk is 0 if not
+    // from a container" true for a caller that did not zero it.
     if (out)
         memset(out, 0, sizeof(*out));
 
@@ -823,15 +823,13 @@ int eir_validate_payload(const uint8_t* pay, size_t pay_size, const EirDisasmSin
             return eir_fail(err, errlen, "func int_regs exceeds budget");
         if (fe.vec_regs > h.vec_budget)
             return eir_fail(err, errlen, "func vec_regs exceeds budget");
-        /* Parameter descriptors: (reg << 4) | type. The register must be legal
-         * for the parameter's class — within the function's declared count for
-         * that class, the pinned mem base (== int_budget) being the exception
-         * that lives outside int_regs by construction.
-         *
-         * No two parameters may name the same register in the same class. Both
-         * engines marshal arguments positionally (ember_eir_jit.c,
-         * ember_eir_interp.c), so `[(r3, ptr), (r3, i64)]` leaves r3 holding the
-         * second argument while "the declared type of r3" is ambiguous. */
+        // Parameter descriptors: (reg << 4) | type. The register must be within the
+        // function's declared count for its class, the pinned mem base (== int_budget)
+        // being the exception that lives outside int_regs by construction.
+        //
+        // No two parameters may name the same register in the same class: both engines
+        // marshal positionally, so `[(r3, ptr), (r3, i64)]` leaves r3 holding the second
+        // argument while "the declared type of r3" is ambiguous.
         int_seen = 0;
         vec_seen = 0;
         for (pi = 0; pi < fe.param_count; pi++) {
@@ -853,13 +851,11 @@ int eir_validate_payload(const uint8_t* pay, size_t pay_size, const EirDisasmSin
             *seen |= (uint16_t)(1u << preg);
         }
 
-        /* The entry function's parameters are the one set nobody marshals: the
-         * host-ABI shim only PUSHes the callee-saved registers (ember_eir_jit.c),
-         * and the prologue skips zeroing anything declared a parameter. An entry
-         * declaring a parameter in r1 would therefore receive the host's live
-         * rbx. Non-entry functions are safe — a validated caller writes theirs.
-         * So the entry may declare the pinned memory base and nothing else;
-         * every module in the corpus already declares exactly that. */
+        // The entry's parameters are the one set nobody marshals: the host-ABI shim only
+        // PUSHes callee-saved registers and the prologue skips zeroing anything declared a
+        // parameter, so an entry declaring a parameter in r1 would receive the host's live
+        // rbx. Non-entry functions are safe — a validated caller writes theirs. So the
+        // entry may declare the pinned memory base and nothing else.
         if (fi == h.entry_func) {
             if (fe.param_count != 1)
                 return eir_fail(err, errlen, "entry function must declare exactly one parameter");
@@ -872,14 +868,14 @@ int eir_validate_payload(const uint8_t* pay, size_t pay_size, const EirDisasmSin
 
         memset(&v, 0, sizeof(v));
         v.int_budget = h.int_budget;
-        v.int_regs = (uint8_t)fe.int_regs; /* both bounded by their budget above */
+        v.int_regs = (uint8_t)fe.int_regs; // both bounded by their budget above
         v.vec_regs = (uint8_t)fe.vec_regs;
         v.v128_count = h.v128_count;
         v.f64_count = h.f64_count;
         v.f32_count = h.f32_count;
         v.bb_count = fe.bb_count;
         v.func_count = h.func_count;
-        v.block_count = 1; /* function entry starts block 0 */
+        v.block_count = 1; // function entry starts block 0
         v.dis = dis;
         v.err = err;
         v.errlen = errlen;
@@ -891,11 +887,11 @@ int eir_validate_payload(const uint8_t* pay, size_t pay_size, const EirDisasmSin
             decode_instr(&v, &co, &cr, &ci);
         if (v.failed)
             return -1;
-        /* Every stream must be consumed exactly to its recorded length. */
+        // Every stream must be consumed exactly to its recorded length.
         if (!cur_at_end(&cr) || !cur_at_end(&ci))
             return eir_fail(err, errlen, "decode did not consume the whole function body (regs/imms stream residue)");
-        /* The body must have ended on a terminator (block_count already counts
-         * entry as block 0; a trailing terminator does not open a new block). */
+        // The body must have ended on a terminator: block_count already counts entry as
+        // block 0, and a trailing terminator does not open a new block.
         if (v.block_count != fe.bb_count) {
             char msg[96];
             snprintf(msg, sizeof(msg), "decoded block count %u != declared bb_count %u", v.block_count, fe.bb_count);
@@ -914,6 +910,8 @@ int eir_validate_payload(const uint8_t* pay, size_t pay_size, const EirDisasmSin
     }
     return 0;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 int eir_validate_file(const uint8_t* file, size_t n, const EirDisasmSink* dis, char* err, size_t errlen,
                       EirValidateSummary* out) {

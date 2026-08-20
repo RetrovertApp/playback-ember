@@ -1,43 +1,32 @@
-/*
- * ember_eir_interp.c — reference interpreter for the Ember register IR.
- *
- * Executes the EIR section (see ember_eir.h / docs/design/eir-format-v0.md) one
- * instruction at a time against a flat, base-relative memory region. It is the
- * correctness anchor for the JIT backends (ADR 0005, issue #56): what this
- * interpreter renders is by definition the right answer, so a backend is correct
- * exactly when it matches it (within the existing audio epsilons).
- *
- * Decoding mirrors the validator (ember_eir_validate.cpp) — the three byte
- * streams are walked in lockstep, and every stream's per-instruction byte count
- * is fixed by the opcode + structural bytes — but here each instruction also has
- * an effect on the register files / memory. Two register files hold the two
- * classes (INT for i1..i64/ptr, VEC for f32/f64); the pinned flat-memory base is
- * INT register EIR_INT_BUDGET and carries linear address 0, so a folded
- * `[mem+disp]` access reads memory[disp] and a `[reg+disp]` access reads
- * memory[reg+disp] — reg already holds a virtual address.
- *
- * Phi-resolution moves (EIR_OP_MOV / EIR_OP_MOV_IMM) precede a terminator. They
- * are lowered as a true parallel copy: the run buffers each move into PhiBuf as
- * it decodes them and flushes the whole batch at once (phibuf_flush) when the
- * terminator is reached, so a move never observes an earlier move's result. On a
- * multi-successor (critical) edge the serializer additionally splits the edge —
- * the moves live in a per-edge landing-pad block reached only along that edge —
- * so they can never clobber a register still live along a sibling edge. See
- * eir_step's terminator handling and emit_edge_moves/edge_target in
- * ember_eir_serialize.cpp.
- */
+// Reference interpreter for the Ember register IR: executes an EIR section one
+// instruction at a time against a flat, base-relative memory region. It is the
+// correctness anchor for the JIT backends (ADR 0005) — what this renders is by
+// definition the right answer, and a backend is correct exactly when it matches within
+// the audio epsilons.
+//
+// Decoding mirrors the validator (three streams walked in lockstep, per-instruction byte
+// counts fixed by the opcode + structural bytes) but each instruction also has an effect
+// on the register files / memory. INT holds i1..i64/ptr, VEC holds f32/f64/vectors; the
+// pinned flat-memory base is INT register EIR_INT_BUDGET carrying linear address 0, so
+// `[mem+disp]` reads memory[disp] and `[reg+disp]` reads memory[reg+disp].
+//
+// Phi-resolution moves (MOV / MOV_IMM) precede a terminator and lower as a true parallel
+// copy: each is buffered into PhiBuf as decoded and the batch flushes at the terminator,
+// so a move never observes an earlier move's result. On a critical edge the serializer
+// also splits the edge, so moves can never clobber a register live along a sibling edge.
 
 #include "ember_eir_interp.h"
 
 #include "ember_eir.h"
-#include "ember_eir_validate.h" /* the load-time gate eir_module_parse calls */
+#include "ember_eir_validate.h" // the load-time gate eir_module_parse calls
 
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* ---- Small failure helper -------------------------------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int eir_fail(char* err, size_t errlen, const char* msg) {
     if (err && errlen) {
         strncpy(err, msg, errlen - 1);
@@ -46,7 +35,9 @@ static int eir_fail(char* err, size_t errlen, const char* msg) {
     return -1;
 }
 
-/* printf-style variant, for errors that want the offending address/size. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// printf-style variant, for errors that want the offending address/size.
+
 static int eir_failf(char* err, size_t errlen, const char* fmt, ...) {
     if (err && errlen) {
         va_list ap;
@@ -57,18 +48,23 @@ static int eir_failf(char* err, size_t errlen, const char* fmt, ...) {
     return -1;
 }
 
-/* ---- Cursor over one code stream (bounds-checked) -------------------------- */
+// Cursor over one code stream, bounds-checked.
 typedef struct {
     const uint8_t* p;
     const uint8_t* end;
     int overrun;
 } Cur;
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void cur_init(Cur* c, const uint8_t* base, uint32_t off, uint32_t len) {
     c->p = base + off;
     c->end = base + off + len;
     c->overrun = 0;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint8_t cur_u8(Cur* c) {
     if (c->p >= c->end) {
         c->overrun = 1;
@@ -76,6 +72,9 @@ static uint8_t cur_u8(Cur* c) {
     }
     return *c->p++;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint64_t cur_uleb(Cur* c) {
     uint64_t r = 0;
     int shift = 0;
@@ -90,6 +89,9 @@ static uint64_t cur_uleb(Cur* c) {
     }
     return r;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int64_t cur_sleb(Cur* c) {
     int64_t r = 0;
     int shift = 0;
@@ -104,7 +106,9 @@ static int64_t cur_sleb(Cur* c) {
     return r;
 }
 
-/* Read `n` packed 4-bit register ids (ceil(n/2) bytes, high nibble first). */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Read `n` packed 4-bit register ids (ceil(n/2) bytes, high nibble first).
+
 static void read_regs(Cur* c, unsigned n, unsigned* out) {
     unsigned bytes = (n + 1) / 2, produced = 0;
     for (unsigned i = 0; i < bytes; i++) {
@@ -116,6 +120,8 @@ static void read_regs(Cur* c, unsigned n, unsigned* out) {
     }
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static unsigned popcount8(uint8_t x) {
     unsigned n = 0;
     while (x) {
@@ -125,7 +131,9 @@ static unsigned popcount8(uint8_t x) {
     return n;
 }
 
-/* ---- Type width / register-class helpers ----------------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Type width / register-class helpers.
+
 static unsigned type_bits(EirType t) {
     switch (t) {
         case EIR_T_I1:
@@ -155,12 +163,21 @@ static unsigned type_bits(EirType t) {
             return 0;
     }
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint64_t width_mask(unsigned bits) {
     return bits >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << bits) - 1);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static uint64_t zext_to(uint64_t v, EirType t) {
     return v & width_mask(type_bits(t));
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int64_t sext_of(uint64_t v, unsigned bits) {
     if (bits == 0 || bits >= 64)
         return (int64_t)v;
@@ -171,18 +188,23 @@ static int64_t sext_of(uint64_t v, unsigned bits) {
     return (int64_t)v;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int is_int_type(EirType t) {
     return t >= EIR_T_I1 && t <= EIR_T_I64;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static int is_fp_type(EirType t) {
     return t == EIR_T_F32 || t == EIR_T_F64;
 }
 
-/* Reject cast encodings that cannot originate from valid scalar LLVM IR. The
- * serializer only emits valid CastInsts, but keeping these constraints here
- * prevents a malformed EIR opcode/type pair from silently executing as a
- * different cast. v0 has no vector types, so pointer bitcasts are ptr -> ptr. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Reject cast encodings that cannot come from valid scalar LLVM IR. The serializer only
+// emits valid CastInsts; the point is to stop a malformed opcode/type pair from silently
+// executing as a different cast.
+
 static int validate_cast(EirOp op, EirType dst, EirType src, char* err, size_t errlen) {
     unsigned dbits = type_bits(dst);
     unsigned sbits = type_bits(src);
@@ -234,36 +256,46 @@ static int validate_cast(EirOp op, EirType dst, EirType src, char* err, size_t e
     return 0;
 }
 
-/* ---- Register files -------------------------------------------------------- */
+// Register files.
 typedef struct {
-    uint64_t i[EIR_REG_MAX];   /* INT class: canonical zero-extended low-width bits    */
-    uint64_t v[EIR_REG_MAX];   /* VEC class low 64 bits: scalar f32(low32)/f64, lane 0 */
-    uint64_t vhi[EIR_REG_MAX]; /* VEC class high 64 bits: the upper lane(s), v2 only   */
+    uint64_t i[EIR_REG_MAX];   // INT class: canonical zero-extended low-width bits
+    uint64_t v[EIR_REG_MAX];   // VEC class low 64 bits: scalar f32(low32)/f64, lane 0
+    uint64_t vhi[EIR_REG_MAX]; // VEC class high 64 bits: the upper lane(s)
 } Regs;
 
-/* A 128-bit vector register value (low ++ high 64-bit halves), matching an SSE2
- * xmm. Scalar f32/f64 live in `lo` (lane 0); `hi` is the upper lane(s). */
+// A 128-bit vector register value (low ++ high 64-bit halves), matching an SSE2 xmm.
+// Scalar f32/f64 live in `lo` (lane 0); `hi` is the upper lane(s).
 typedef struct {
     uint64_t lo, hi;
 } V128;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static V128 vec128_read(const Regs* R, unsigned r) {
     V128 v = { R->v[r], R->vhi[r] };
     return v;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vec128_write(Regs* R, unsigned r, V128 v) {
     R->v[r] = v.lo;
     R->vhi[r] = v.hi;
 }
 
-/* Raw bits of lane `lane` (element width `elem_bits` = 32 or 64) of a 128-bit
- * vector, and the inverse. Lane 0/1 occupy `lo`, lane 2/3 (32-bit only) `hi`. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Raw bits of one lane of a 128-bit vector (element width 32 or 64), and the inverse.
+// Lanes 0/1 occupy `lo`, lanes 2/3 (32-bit only) `hi`.
+
 static uint64_t v128_lane(V128 v, unsigned elem_bits, unsigned lane) {
     if (elem_bits == 64)
         return lane ? v.hi : v.lo;
     uint64_t word = (lane < 2) ? v.lo : v.hi;
     return (word >> (32u * (lane & 1u))) & 0xffffffffu;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void v128_set_lane(V128* v, unsigned elem_bits, unsigned lane, uint64_t bits) {
     if (elem_bits == 64) {
         if (lane)
@@ -276,7 +308,9 @@ static void v128_set_lane(V128* v, unsigned elem_bits, unsigned lane, uint64_t b
     unsigned sh = 32u * (lane & 1u);
     *word = (*word & ~((uint64_t)0xffffffffu << sh)) | ((bits & 0xffffffffu) << sh);
 }
-/* Lane bits <-> double, honoring the element width (f32 rounds through float). */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Lane bits <-> double, honoring the element width (f32 rounds through float).
+
 static double v128_lane_f(V128 v, unsigned elem_bits, unsigned lane) {
     uint64_t b = v128_lane(v, elem_bits, lane);
     if (elem_bits == 32) {
@@ -289,6 +323,9 @@ static double v128_lane_f(V128 v, unsigned elem_bits, unsigned lane) {
     memcpy(&d, &b, 8);
     return d;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void v128_set_lane_f(V128* v, unsigned elem_bits, unsigned lane, double d) {
     uint64_t b;
     if (elem_bits == 32) {
@@ -302,44 +339,59 @@ static void v128_set_lane_f(V128* v, unsigned elem_bits, unsigned lane, double d
     v128_set_lane(v, elem_bits, lane, b);
 }
 
-/* Per-function block-start table (opcode/regs/imms stream offsets of each basic
- * block), computed once by the linear pre-scan and cached so a function called
- * many times (kklangzeug's per-voice procs) is not re-scanned on every call. */
+// Per-function block-start table (stream offsets of each basic block), built once by the
+// linear pre-scan and cached so a function called many times is not re-scanned per call.
 typedef struct {
-    uint32_t (*bstart)[3]; /* nblk entries, or NULL until built (see `built`) */
+    uint32_t (*bstart)[3]; // nblk entries, or NULL until built (see `built`)
     uint32_t nblk;
-    uint32_t nreload; /* highest RELOADed slot + 1 (0 = the function never reloads) */
+    uint32_t nreload; // highest RELOADed slot + 1 (0 = the function never reloads)
     int built;
 } FnBlocks;
 
-/* Recursive function runner (defined below eir_step, which calls it for internal
- * calls). R is pre-populated with the callee's parameters; fb caches every
- * function's block table for the whole run. */
+// Recursive function runner, defined below eir_step which calls it for internal calls. R
+// is pre-populated with the callee's parameters; fb caches block tables for the run.
 static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Regs* R, FnBlocks* fb, char* err,
                             size_t errlen);
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static double vec_f64(const Regs* R, unsigned r) {
     double d;
     memcpy(&d, &R->v[r], 8);
     return d;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static float vec_f32(const Regs* R, unsigned r) {
     float f;
     uint32_t lo = (uint32_t)R->v[r];
     memcpy(&f, &lo, 4);
     return f;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void set_vec_f64(Regs* R, unsigned r, double d) {
     memcpy(&R->v[r], &d, 8);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void set_vec_f32(Regs* R, unsigned r, float f) {
     uint32_t lo;
     memcpy(&lo, &f, 4);
     R->v[r] = lo;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static double vec_read(const Regs* R, unsigned r, EirType t) {
     return t == EIR_T_F32 ? (double)vec_f32(R, r) : vec_f64(R, r);
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static void vec_write(Regs* R, unsigned r, EirType t, double d) {
     if (t == EIR_T_F32)
         set_vec_f32(R, r, (float)d);
@@ -347,16 +399,15 @@ static void vec_write(Regs* R, unsigned r, EirType t, double d) {
         set_vec_f64(R, r, d);
 }
 
-/* ---- Constant-pool immediate decode (under an auxiliary type) -------------- */
-/* Returns raw bits; caller reinterprets. For int aux the value is a signed LEB
- * (returned sign-preserving in the low bits); for f32/f64 aux it is a pool
- * index resolved to the stored bit pattern. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Constant-pool immediate decode under an auxiliary type. An int aux is a signed LEB;
+// an f32/f64 aux is a pool index resolved to the stored bit pattern.
+
 static double imm_vec(const EirModule* m, Cur* ci, EirType aux) {
     uint64_t idx = cur_uleb(ci);
-    /* An out-of-range pool index is a malformed module, not a value: raise the
-     * cursor's overrun flag so the caller's existing overrun check turns it into
-     * a hard fault instead of silently substituting 0.0 (which would render
-     * plausible-but-wrong audio). */
+    // An out-of-range pool index is a malformed module, not a value: raise the overrun
+    // flag so the caller's check makes it a hard fault rather than substituting 0.0 and
+    // rendering plausible-but-wrong audio.
     if (aux == EIR_T_F32) {
         if (idx >= m->f32_count) {
             ci->overrun = 1;
@@ -371,9 +422,10 @@ static double imm_vec(const EirModule* m, Cur* ci, EirType aux) {
     return m->f64_pool[idx];
 }
 
-/* Decode a 128-bit vector immediate: a uleb index into the v128 pool resolved to
- * its raw 16 bytes. An out-of-range index raises the overrun flag (a hard fault),
- * never a silent zero. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Decode a 128-bit vector immediate: a uleb index into the v128 pool resolved to its raw
+// 16 bytes. An out-of-range index raises the overrun flag, never a silent zero.
+
 static V128 imm_v128(const EirModule* m, Cur* ci) {
     uint64_t idx = cur_uleb(ci);
     V128 r = { 0, 0 };
@@ -386,45 +438,48 @@ static V128 imm_v128(const EirModule* m, Cur* ci) {
     return r;
 }
 
-/* ---- Runtime math (the player-shipped implementations) --------------------- */
-/* fluxerator only reaches floor/round/trunc/nearbyint/fabs/fmod — all exactly
- * rounded, so libm is bit-identical. sin/cos/exp2/log2 ship the same inline
- * polynomials the lifter bakes in (tools/x86_lift.cpp build_inline_*), so a
- * module serialized without inline-math folding still renders faithfully; pow
- * and the remaining rounding ops defer to libm. Cross-ISA bit-identity is not
- * promised (ADR 0005 §7) — audio-epsilon validation governs. */
-/* llvm.round as LLVM lowers it on x86 (no half-away instruction exists):
- * trunc(x + copysign(0.5, x)). This disagrees with libm round() at the largest
- * double below k+0.5 — x + 0.5 rounds UP to k+1 there, so this form yields k+1
- * where round() yields k. The native reference (snapshot_llvm) executes the
- * lowered form, so the interpreter must too: temp_teaser (issue #73) hits such
- * a boundary value in the inline-sin reduction and lands a Clinkster oscillator
- * transition one sample off otherwise. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Runtime math, the player-shipped implementations. floor/round/trunc/nearbyint/fabs/fmod
+// are exactly rounded, so libm is bit-identical. sin/cos/exp2/log2 ship the same inline
+// polynomials the lifter bakes in (x86_lift.cpp build_inline_*) so a module serialized
+// without inline-math folding still renders faithfully; pow and the rest defer to libm.
+// Cross-ISA bit-identity is not promised (ADR 0005 §7) — audio epsilons govern.
+//
+// round_llvm_x86 is llvm.round as LLVM lowers it on x86, there being no half-away
+// instruction: trunc(x + copysign(0.5, x)). It disagrees with libm round() at the largest
+// double below k+0.5, where x + 0.5 rounds UP and this form yields k+1 instead of k. The
+// native reference executes the lowered form, so the interpreter must too — temp_teaser
+// hits such a value in the inline-sin reduction and lands a Clinkster oscillator
+// transition one sample off otherwise.
+
 static double round_llvm_x86(double x) {
     return trunc(x + copysign(0.5, x));
 }
 
-/* fptosi as x86 hardware executes it (cvttsd2si), which is also what x87 fist
- * stores: an out-of-range or NaN input yields the "integer indefinite"
- * 0x8000...0 instead of C's undefined behavior / low-bit wrap. LLVM lowers
- * fptosi to cvttsd2si of the NEXT machine width up (i16/i8 go through the
- * 32-bit form and truncate), so saturation happens at 32 or 64 bits and the
- * final width mask wraps that result. temp_teaser (issue #73) runs a Clinkster
- * phase accumulator past 2^31, where the interpreter's previous wrap produced a
- * different `& 0xffff` wave-table index than the native reference. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// fptosi as x86 hardware executes it (cvttsd2si, also what x87 fist stores): an
+// out-of-range or NaN input yields the "integer indefinite" 0x8000...0 rather than C's
+// UB / low-bit wrap. LLVM lowers fptosi to cvttsd2si of the NEXT machine width up (i16/i8
+// go through the 32-bit form and truncate), so saturation happens at 32 or 64 bits and
+// the final width mask wraps that. temp_teaser runs a Clinkster phase accumulator past
+// 2^31, where a plain wrap yields a different `& 0xffff` wave-table index than native.
+
 static uint64_t fptosi_x86(double x, unsigned wbits) {
     if (wbits > 32) {
         if (!(x >= -9223372036854775808.0 && x < 9223372036854775808.0))
-            return 0x8000000000000000ull; /* NaN or out of i64 range */
+            return 0x8000000000000000ull; // NaN or out of i64 range
         return (uint64_t)(int64_t)x;
     }
     if (!(x >= -2147483648.0 && x < 2147483648.0))
-        return 0x80000000u; /* NaN or out of i32 range */
+        return 0x80000000u; // NaN or out of i32 range
     return (uint64_t)(int64_t)(int32_t)x;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static double inline_sin(double x) {
     double inv_2pi = 1.0 / (2.0 * 3.14159265358979323846);
-    /* build_inline_sin emits Intrinsic::round here; match its x86 lowering. */
+    // build_inline_sin emits Intrinsic::round here; match its x86 lowering.
     double n = round_llvm_x86(x * inv_2pi);
     double two_pi_hi = 6.283185307179586;
     double two_pi_lo = 2.4492935982947064e-16;
@@ -448,6 +503,9 @@ static double inline_sin(double x) {
     r = 1.0 + r * x2;
     return xr * r;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static double inline_exp2(double x) {
     double xi = floor(x);
     double xf = x - xi;
@@ -471,6 +529,9 @@ static double inline_exp2(double x) {
     memcpy(&pow2i, &bits, 8);
     return r * pow2i;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static double inline_log2(double x) {
     uint64_t bits;
     memcpy(&bits, &x, 8);
@@ -492,6 +553,9 @@ static double inline_log2(double x) {
     double ln_m = 2.0 * (y * r);
     return e_f64 + ln_m * 1.4426950408889634;
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static double run_callee(uint8_t callee, double a, double b) {
     switch (callee) {
         case EIR_CALL_FLOOR:
@@ -501,8 +565,8 @@ static double run_callee(uint8_t callee, double a, double b) {
         case EIR_CALL_TRUNC:
             return trunc(a);
         case EIR_CALL_ROUND:
-            /* EIR_CALL_ROUND serializes llvm.round; match the lowered form the
-             * native reference executes, not libm round() (see round_llvm_x86). */
+            // llvm.round: match the lowered form the native reference executes, not libm
+            // round() (see round_llvm_x86).
             return round_llvm_x86(a);
         case EIR_CALL_NEARBYINT:
             return nearbyint(a);
@@ -515,7 +579,7 @@ static double run_callee(uint8_t callee, double a, double b) {
         case EIR_CALL_SIN:
             return inline_sin(a);
         case EIR_CALL_COS:
-            return inline_sin(a + 1.5707963267948966); /* cos(x) = sin(x + pi/2) */
+            return inline_sin(a + 1.5707963267948966); // cos(x) = sin(x + pi/2)
         case EIR_CALL_EXP2:
             return inline_exp2(a);
         case EIR_CALL_LOG2:
@@ -531,7 +595,9 @@ static double run_callee(uint8_t callee, double a, double b) {
     }
 }
 
-/* ---- Integer / float predicate evaluation ---------------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Integer / float predicate evaluation.
+
 static int eval_icmp(uint8_t pred, uint64_t a, uint64_t b, EirType oty) {
     unsigned bits = type_bits(oty);
     uint64_t ua = a & width_mask(bits), ub = b & width_mask(bits);
@@ -561,6 +627,9 @@ static int eval_icmp(uint8_t pred, uint64_t a, uint64_t b, EirType oty) {
             return 0;
     }
 }
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static int eval_fcmp(uint8_t pred, double a, double b) {
     int unord = isnan(a) || isnan(b);
     switch (pred) {
@@ -601,32 +670,33 @@ static int eval_fcmp(uint8_t pred, double a, double b) {
     }
 }
 
-/* ---- Bounded memory access ------------------------------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Bounded memory access.
+
 static int mem_ok(const EirExecCtx* ctx, uint64_t addr, uint64_t n) {
     return addr + n <= ctx->mem_size && addr + n >= addr;
 }
 
-/* ---- Phi-move parallel copy ------------------------------------------------ */
-/* The serializer emits a block's phi-resolution moves as a sequential run of
- * MOV/MOV_IMM just before the terminator, but their semantics are a *parallel*
- * copy: every source must be read from the pre-copy register state. A run like
- * `mov r2=r1; mov r1=r2` is a 2-cycle (swap) that sequential execution corrupts
- * (both land on r1's old value). We therefore buffer each move's already-read
- * value and apply all writes together once the run ends (before the terminator),
- * which is correct for any permutation/cycle. This is the phi-lowering soundness
- * fix ADR 0005 / the EIR v0 spec assign to the interpreter. */
+// Phi-move parallel copy. The serializer emits a block's phi-resolution moves as a
+// sequential run of MOV/MOV_IMM before the terminator, but their semantics are a PARALLEL
+// copy: every source must be read from the pre-copy state. `mov r2=r1; mov r1=r2` is a
+// swap that sequential execution corrupts (both land on r1's old value). Buffering each
+// move's already-read value and applying all writes at the end of the run is correct for
+// any permutation or cycle.
 typedef struct {
-    int is_vec;  /* destination is a VEC register (scalar f32/f64 or a vector) */
-    int is_v128; /* destination is a 128-bit vector: also copy the high lane(s) */
+    int is_vec;  // destination is a VEC register (scalar f32/f64 or a vector)
+    int is_v128; // destination is a 128-bit vector: also copy the high lane(s)
     unsigned dst;
-    uint64_t bits; /* low 64 bits (scalar value / vector lane 0..1) */
-    uint64_t hi;   /* high 64 bits (vector lane 1/2..3), valid iff is_v128 */
+    uint64_t bits; // low 64 bits (scalar value / vector lane 0..1)
+    uint64_t hi;   // high 64 bits (vector lane 1/2..3), valid iff is_v128
 } PhiCopy;
 
 typedef struct {
     PhiCopy c[32];
     unsigned n;
 } PhiBuf;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static int phibuf_flush(PhiBuf* pb, Regs* R, char* err, size_t errlen) {
     for (unsigned i = 0; i < pb->n; i++) {
@@ -644,13 +714,12 @@ static int phibuf_flush(PhiBuf* pb, Regs* R, char* err, size_t errlen) {
     return 0;
 }
 
-/* ---- One instruction ------------------------------------------------------- */
-/* Decodes/advances all three cursors. When exec != 0, applies the effect to R
- * and ctx->mem. On a terminator sets *out_next: >=0 = next block index, -1 = ret,
- * -2 = unreachable. Returns 1 for a terminator, 0 for a non-terminator, <0 on a
- * fault (message in err). Phi moves (MOV/MOV_IMM) append to `pb` (read-now,
- * write-on-flush) rather than writing directly, so a run of them applies as a
- * parallel copy. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Decode one instruction, advancing all three cursors; when exec != 0 also apply its
+// effect to R and ctx->mem. On a terminator sets *out_next: >=0 next block, -1 ret,
+// -2 unreachable, -3 trap. Returns 1 for a terminator, 0 otherwise, <0 on a fault. Phi
+// moves append to `pb` (read-now, write-on-flush) instead of writing directly.
+
 static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, EirExecCtx* ctx, Regs* R, int* out_next,
                     PhiBuf* pb, FnBlocks* fb, uint64_t* spill_lo, uint64_t* spill_hi, uint32_t* scan_nreload, char* err,
                     size_t errlen) {
@@ -673,18 +742,17 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
             unsigned rs[16];
             read_regs(cr, nreg, rs);
 
-            /* validate_cast models scalar cast type constraints; vector casts
-             * (packed fptrunc/fpext) are checked structurally in the vector branch. */
+            // validate_cast models scalar cast constraints; vector casts are checked
+            // structurally in the vector branch below.
             if (!eir_type_is_vec(rty) && !eir_type_is_vec(aux)) {
                 if (validate_cast(op, rty, aux, err, errlen) < 0)
                     return -1;
             }
 
-            /* Packed vector value op (v2 — the Oidos SSE2 path). A vector
-             * result means every operand is VEC-class 128-bit (a register value or
-             * a v128 pool immediate), including a select's lane mask; the op is
-             * applied lane by lane (bitwise ops on the raw 128 bits). Handled here
-             * so the scalar gather below stays untouched. */
+            // Packed vector value op. A vector result means every operand is VEC-class
+            // 128-bit (register value or v128 pool immediate), including a select's lane
+            // mask; the op applies lane by lane, bitwise ops on the raw 128 bits. Split
+            // out here so the scalar gather below stays untouched.
             if (eir_type_is_vec(rty)) {
                 unsigned lanes = eir_vec_lanes(rty);
                 EirType elem = eir_vec_elem(rty);
@@ -712,8 +780,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                     case EIR_OP_FDIV:
                         for (unsigned l = 0; l < lanes; l++) {
                             double a = v128_lane_f(vv[0], ebits, l), b = v128_lane_f(vv[1], ebits, l), r = 0.0;
-                            /* f32 lanes must round in float to match LLVM's
-                             * single-precision ops; f64 computes in double. */
+                            // f32 lanes must round in float to match LLVM's
+                            // single-precision ops; f64 computes in double.
                             if (ebits == 32) {
                                 float fa = (float)a, fb = (float)b, fr = 0.0f;
                                 fr = (op == EIR_OP_FADD)   ? fa + fb
@@ -732,9 +800,9 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                         break;
                     case EIR_OP_FMIN:
                     case EIR_OP_FMAX:
-                        /* minpd/maxpd semantics, per lane: (a<b)/(a>b) ? a : b, so
-                         * an unordered lane or a tie yields b. f32 lanes compare in
-                         * float for the same reason the arithmetic above does. */
+                        // minpd/maxpd per lane: (a<b)/(a>b) ? a : b, so an unordered
+                        // lane or a tie yields b. f32 compares in float for the same
+                        // reason the arithmetic above does.
                         for (unsigned l = 0; l < lanes; l++) {
                             double a = v128_lane_f(vv[0], ebits, l), b = v128_lane_f(vv[1], ebits, l);
                             int take_a;
@@ -749,10 +817,9 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                         for (unsigned l = 0; l < lanes; l++)
                             v128_set_lane_f(&res, ebits, l, -v128_lane_f(vv[0], ebits, l));
                         break;
-                    /* Packed convert (CVTPD2PS / CVTPS2PD): read each lane at the
-                     * source element width, write it at the result element width
-                     * (v128_set_lane_f rounds to f32 when narrowing). Lane count is
-                     * preserved (v2f64 <-> v2f32). */
+                    // Packed convert (CVTPD2PS / CVTPS2PD): read each lane at the source
+                    // element width, write at the result width (v128_set_lane_f rounds to
+                    // f32 when narrowing). Lane count is preserved.
                     case EIR_OP_FPTRUNC:
                     case EIR_OP_FPEXT: {
                         unsigned src_ebits = type_bits(eir_vec_elem(aux));
@@ -760,7 +827,7 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                             v128_set_lane_f(&res, ebits, l, v128_lane_f(vv[0], src_ebits, l));
                         break;
                     }
-                    /* Bitwise ops are lane-agnostic — operate on the raw 128 bits. */
+                    // Bitwise ops are lane-agnostic — operate on the raw 128 bits.
                     case EIR_OP_AND:
                         res.lo = vv[0].lo & vv[1].lo;
                         res.hi = vv[0].hi & vv[1].hi;
@@ -773,23 +840,20 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                         res.lo = vv[0].lo ^ vv[1].lo;
                         res.hi = vv[0].hi ^ vv[1].hi;
                         break;
-                    /* Per-lane blend from an all-ones/all-zero lane mask (vv[0]):
-                     * (mask & a) | (~mask & b), the SSE2 andpd/andnpd/orpd form. */
+                    // Per-lane blend from an all-ones/all-zero mask (vv[0]):
+                    // (mask & a) | (~mask & b), the SSE2 andpd/andnpd/orpd form.
                     case EIR_OP_SELECT:
                         res.lo = (vv[0].lo & vv[1].lo) | (~vv[0].lo & vv[2].lo);
                         res.hi = (vv[0].hi & vv[1].hi) | (~vv[0].hi & vv[2].hi);
                         break;
-                    /* Vector<->vector bitcast is a raw 128-bit copy. */
+                    // Vector<->vector bitcast is a raw 128-bit copy.
                     case EIR_OP_BITCAST:
                         res = vv[0];
                         break;
-                    /* Packed integer sign/zero-extend, lane by lane. The only
-                     * source in practice is a `<N x i1>` compare mask, which
-                     * map_type already carries at the destination lane width
-                     * (V2I64 / V4I32) as an all-ones/all-zero mask — so this is
-                     * an identity broadening. Implemented generally anyway:
-                     * read each source lane at its width and re-emit it at the
-                     * result lane width, sign-extending for SEXT. */
+                    // Packed integer sign/zero-extend, lane by lane. In practice the only
+                    // source is a `<N x i1>` compare mask that map_type already carries at
+                    // the destination lane width, making this an identity broadening; the
+                    // general form is implemented anyway.
                     case EIR_OP_SEXT:
                     case EIR_OP_ZEXT: {
                         unsigned src_ebits = type_bits(eir_vec_elem(aux));
@@ -813,20 +877,18 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                 return 0;
             }
 
-            /* Gather each source operand (register value or decoded immediate),
-             * split by register class so we read the right file. The int channel
-             * carries INT-class operands (and bitcast's raw source bits); the vec
-             * channel carries VEC-class values. Sized to the full nsrc range the
-             * 4-bit EIR_VAL_NSRC field can encode (up to EIR_REG_MAX operands), so
-             * a spec-legal wide op cannot overflow these locals. */
+            // Gather each source operand (register value or decoded immediate), split by
+            // class so we read the right file: the int channel carries INT-class operands
+            // plus bitcast's raw source bits, the vec channel VEC-class values. Sized to
+            // the full 4-bit EIR_VAL_NSRC range so a spec-legal wide op cannot overflow.
             uint64_t iv[EIR_REG_MAX];
             double dv[EIR_REG_MAX];
             unsigned reg_i = 1;
             for (unsigned k = 0; k < nsrc; k++) {
                 int is_imm = (immmask >> k) & 1u;
-                /* Operand register class: casts take the aux (source) class for
-                 * their sole operand; select's operand 0 is the i1 condition
-                 * (INT); everything else takes the result class. */
+                // Operand class: casts take the aux (source) class for their sole
+                // operand, select's operand 0 is the i1 condition (INT), everything else
+                // takes the result class.
                 EirRegClass cls;
                 if (op == EIR_OP_SELECT && k == 0)
                     cls = EIR_RC_INT;
@@ -863,8 +925,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                 } else {
                     unsigned r = rs[reg_i++];
                     if (cls == EIR_RC_VEC) {
-                        /* Narrowing/widening casts read their operand at the
-                         * source (aux) type; arithmetic/select at the result type. */
+                        // Narrowing/widening casts read their operand at the source (aux)
+                        // type; arithmetic and select at the result type.
                         int cast_from_vec = (op == EIR_OP_FPEXT || op == EIR_OP_FPTRUNC || op == EIR_OP_FPTOSI
                                              || op == EIR_OP_FPTOUI || op == EIR_OP_BITCAST);
                         dv[k] = vec_read(R, r, cast_from_vec ? aux : rty);
@@ -894,9 +956,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                 case EIR_OP_MUL:
                     R->i[dst] = (iv[0] * iv[1]) & width_mask(wbits);
                     break;
-                /* Integer divide/remainder. A zero divisor is undefined in LLVM
-                 * and never occurs in a valid render; guard it to 0 so a malformed
-                 * module can't fault the host instead of failing cleanly. */
+                // A zero divisor is UB in LLVM and never occurs in a valid render; guard
+                // it to 0 so a malformed module cannot fault the host.
                 case EIR_OP_UDIV: {
                     uint64_t a = zext_to(iv[0], rty), b = zext_to(iv[1], rty);
                     R->i[dst] = b ? (a / b) & width_mask(wbits) : 0;
@@ -917,12 +978,10 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                     R->i[dst] = b ? ((uint64_t)(a % b)) & width_mask(wbits) : 0;
                     break;
                 }
-                /* Funnel shifts (llvm.fshl/fshr; x86 rol/ror). The shift amount is
-                 * taken modulo the type width, matching the LLVM intrinsics. The
-                 * zero-shift boundary differs by direction — fshl(a,b,0)=a (high
-                 * word of a:b), fshr(a,b,0)=b (low word) — so the two ops must NOT
-                 * share a branch (they coincide only for the rotate form a==b that
-                 * x86 rol/ror always emits). */
+                // Funnel shifts (llvm.fshl/fshr; x86 rol/ror). Shift amount is modulo the
+                // type width, per the LLVM intrinsics. The zero-shift boundary differs by
+                // direction — fshl(a,b,0)=a, fshr(a,b,0)=b — so the two must NOT share a
+                // branch; they coincide only for the rotate form a==b that x86 emits.
                 case EIR_OP_FSHL:
                 case EIR_OP_FSHR: {
                     unsigned w = wbits ? wbits : 1;
@@ -937,8 +996,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                     break;
                 }
                 case EIR_OP_FREEZE:
-                    /* Poison-resolving pass-through copy (operands are never poison
-                     * in a real render). */
+                    // Poison-resolving pass-through copy; operands are never poison in a
+                    // real render.
                     if (eir_type_class(rty) == EIR_RC_VEC)
                         vec_write(R, dst, rty, dv[0]);
                     else
@@ -962,8 +1021,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                 case EIR_OP_ASHR:
                     R->i[dst] = ((uint64_t)(sext_of(iv[0], wbits) >> (iv[1] & 63))) & width_mask(wbits);
                     break;
-                /* f32 arithmetic must round in float, not double, to stay
-                 * bit-identical to the LLVM single-precision ops. */
+                // f32 arithmetic must round in float, not double, to stay bit-identical
+                // to the LLVM single-precision ops.
                 case EIR_OP_FADD:
                     if (rty == EIR_T_F32)
                         set_vec_f32(R, dst, (float)dv[0] + (float)dv[1]);
@@ -990,8 +1049,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                     break;
                 case EIR_OP_FMIN:
                 case EIR_OP_FMAX:
-                    /* minsd/maxsd semantics: (a<b)/(a>b) ? a : b (unordered or
-                     * equal -> b). f32 compares in float, as the arithmetic does. */
+                    // minsd/maxsd: (a<b)/(a>b) ? a : b, so unordered or equal yields b.
+                    // f32 compares in float, as the arithmetic does.
                     if (rty == EIR_T_F32) {
                         float fa = (float)dv[0], fb = (float)dv[1];
                         int take_a = (op == EIR_OP_FMIN) ? (fa < fb) : (fa > fb);
@@ -1051,7 +1110,7 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                 case EIR_OP_GEP: {
                     uint64_t a = iv[0];
                     for (unsigned k = 1; k < nsrc; k++)
-                        a += iv[k]; /* i8-scaled offsets, folded by LLVM */
+                        a += iv[k]; // i8-scaled offsets, folded by LLVM
                     R->i[dst] = a & width_mask(wbits);
                     break;
                 }
@@ -1087,7 +1146,7 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
             uint64_t addr = (uint32_t)(base + (uint64_t)disp);
             unsigned nb = type_bits(rty) / 8;
             if (nb == 0)
-                nb = 1; /* i1 loads a byte */
+                nb = 1; // i1 loads a byte
             if (!mem_ok(ctx, addr, nb))
                 return eir_failf(err, errlen, "EIR load out of bounds (addr=0x%llx nb=%u mem_size=0x%llx)",
                                  (unsigned long long)addr, nb, (unsigned long long)ctx->mem_size);
@@ -1203,7 +1262,7 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
 
         case EIR_FMT_CMP: {
             uint8_t types = cur_u8(co);
-            EirType rty = (EirType)(types & 0xf); /* i1, or a vector lane mask (v2) */
+            EirType rty = (EirType)(types & 0xf); // i1, or a vector lane mask
             EirType oty = (EirType)(types >> 4);
             uint8_t pred = cur_u8(co);
             uint8_t flags = cur_u8(co);
@@ -1229,8 +1288,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                 return 0;
             }
             if (vec_cmp) {
-                /* Packed compare -> a per-lane all-ones/all-zero mask in a VEC
-                 * register (SSE2 cmppd/cmpps), consumed by a following select. */
+                // Packed compare -> a per-lane all-ones/all-zero mask in a VEC register
+                // (SSE2 cmppd/cmpps), consumed by a following select.
                 unsigned lanes = eir_vec_lanes(oty);
                 unsigned ebits = type_bits(eir_vec_elem(oty));
                 V128 a = vec128_read(R, rs[1]);
@@ -1347,9 +1406,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
             uint64_t cond = exec ? R->i[rs[0]] : 0;
             uint64_t cond_masked = cond & width_mask(type_bits(oty));
             for (uint64_t k = 0; k < ncases; k++) {
-                /* ncases is read straight off the wire; stop as soon as the imm
-                 * cursor overruns so a bogus huge count can't spin the loop. The
-                 * overrun is reported as a fault right below. */
+                // ncases comes straight off the wire; stop as soon as the imm cursor
+                // overruns so a bogus huge count cannot spin. Reported as a fault below.
                 if (ci->overrun)
                     break;
                 int64_t val = cur_sleb(ci);
@@ -1475,11 +1533,10 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
             unsigned nreg = (has_result ? 1 : 0) + (nsrc - nimm);
             unsigned rs[16];
             read_regs(cr, nreg, rs);
-            /* A packed math callee (llvm.sqrt.v2f64, …) takes vector operands and
-             * applies the scalar runtime lane by lane; a scalar callee reads a
-             * plain double per arg. */
-            double args[EIR_REG_MAX]; /* scalar-call args */
-            V128 vargs[EIR_REG_MAX];  /* vector-call args */
+            // A packed math callee (llvm.sqrt.v2f64, …) takes vector operands and applies
+            // the scalar runtime lane by lane; a scalar callee reads a plain double per arg.
+            double args[EIR_REG_MAX]; // scalar-call args
+            V128 vargs[EIR_REG_MAX];  // vector-call args
             unsigned reg_i = has_result ? 1 : 0;
             for (unsigned k = 0; k < nsrc; k++) {
                 if (vec_call) {
@@ -1552,8 +1609,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
             if (exec) {
                 if (align == 0)
                     align = 1;
-                /* Grow the alloca stack down and align the base; both edges are
-                 * checked so a stack slot can never escape the arena. */
+                // Grow the alloca stack down and align the base; both edges are checked so
+                // a slot can never escape the arena.
                 uint64_t sp = ctx->alloca_sp;
                 if (sp < size || sp - size < ctx->alloca_limit)
                     return eir_fail(err, errlen, "EIR alloca arena exhausted");
@@ -1581,9 +1638,9 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
             unsigned nreg = (has_result ? 1 : 0) + (nsrc - nimm);
             unsigned rs[EIR_REG_MAX];
             read_regs(cr, nreg, rs);
-            /* Decode each argument in order: an immediate arg is an integer sleb;
-             * a register arg records the caller-register index (its class is
-             * resolved from the callee's parameter descriptor below). */
+            // Decode each argument in order: an immediate is an integer sleb, a register
+            // arg records the caller-register index (class resolved from the callee's
+            // parameter descriptor below).
             uint64_t arg_imm[EIR_REG_MAX];
             unsigned arg_reg[EIR_REG_MAX];
             int arg_is_imm[EIR_REG_MAX];
@@ -1613,8 +1670,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                 return eir_fail(err, errlen, "EIR internal call argument count != callee parameter count");
             if ((size_t)fe.params_off + fe.param_count > m->params_size)
                 return eir_fail(err, errlen, "EIR callee params out of bounds");
-            /* Marshal arguments positionally into the callee's parameter registers
-             * (a fresh register file; the pinned base is re-seeded to 0). */
+            // Marshal arguments positionally into the callee's parameter registers, in a
+            // fresh register file with the pinned base re-seeded to 0.
             Regs Rc;
             memset(&Rc, 0, sizeof(Rc));
             Rc.i[EIR_INT_BUDGET] = 0;
@@ -1628,7 +1685,7 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                     if (arg_is_imm[k])
                         return eir_fail(err, errlen, "EIR immediate argument to a vector parameter");
                     Rc.v[preg] = R->v[arg_reg[k]];
-                    Rc.vhi[preg] = R->vhi[arg_reg[k]]; /* full 128-bit vector param (v2) */
+                    Rc.vhi[preg] = R->vhi[arg_reg[k]]; // full 128-bit vector param
                 } else {
                     Rc.i[preg] = arg_is_imm[k] ? (arg_imm[k] & width_mask(type_bits(ptype))) : R->i[arg_reg[k]];
                 }
@@ -1642,11 +1699,10 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
         }
 
         case EIR_FMT_SHUFFLE: {
-            /* shufflevector: build a result vector by selecting, per result lane,
-             * a lane from src0 ++ src1 (indices 0..2N-1) or leaving it undef. The
-             * source may have more lanes than the result (a narrowing shuffle, e.g.
-             * <4 x float> -> <2 x float>), so the source lane count comes from the
-             * source type in the types byte's high nibble. */
+            // shufflevector: per result lane select a lane from src0 ++ src1 (indices
+            // 0..2N-1) or leave it undef. The source may have more lanes than the result
+            // (a narrowing shuffle), so its lane count comes from the types byte's high
+            // nibble, not the result type.
             uint8_t stypes = cur_u8(co);
             EirType rty = (EirType)(stypes & 0xf);
             EirType sty = (EirType)(stypes >> 4);
@@ -1670,7 +1726,7 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                     break;
                 if (!exec || sel == EIR_SHUF_UNDEF)
                     continue;
-                /* Index into the concatenation src0 ++ src1. */
+                // Index into the concatenation src0 ++ src1.
                 V128 src = (sel < src_lanes) ? s0 : s1;
                 unsigned slane = (unsigned)(sel < src_lanes ? sel : sel - src_lanes);
                 v128_set_lane(&res, ebits, (unsigned)l, v128_lane(src, ebits, slane));
@@ -1688,10 +1744,9 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
         }
 
         case EIR_FMT_INSERTELT: {
-            /* insertelement: write one scalar element into a lane of a base vector.
-             * Wire order — regs: dst [, base] [, elt]; imms: [base v128 idx], lane,
-             * [elt scalar imm]. The element register class follows the element type
-             * (fp -> VEC low bits, int -> INT). */
+            // insertelement: write one scalar element into a lane of a base vector. Wire
+            // order — regs: dst [, base] [, elt]; imms: [base v128 idx], lane, [elt imm].
+            // The element register class follows the element type (fp -> VEC, int -> INT).
             uint8_t types = cur_u8(co);
             EirType rty = (EirType)(types & 0xf);
             EirType ety = (EirType)(types >> 4);
@@ -1750,9 +1805,8 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
         }
 
         case EIR_FMT_EXTRACTELT: {
-            /* extractelement: read one lane of a vector into a scalar register. The
-             * destination register class follows the element type (fp -> VEC, int
-             * -> INT). */
+            // extractelement: read one lane of a vector into a scalar register. The dest
+            // register class follows the element type (fp -> VEC, int -> INT).
             uint8_t types = cur_u8(co);
             EirType ety = (EirType)(types & 0xf);
             EirType vty = (EirType)(types >> 4);
@@ -1778,15 +1832,12 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
         }
 
         case EIR_FMT_SPILL: {
-            /* Register spill/reload (v3). RELOAD copies a per-frame spill slot
-             * into a register; SPILL copies a register into a slot. The type byte
-             * gives the register class (INT vs VEC) and, for a 128-bit vector,
-             * whether the upper lane travels too. Slots are private per call
-             * frame, and every slot a function RELOADs is zeroed on entry — a
-             * well-formed module always SPILLs before it RELOADs, but nothing in
-             * the format enforces that and the alternative is reading host stack
-             * residue (issue #123). The pre-scan below records the high-water
-             * mark so only the slots in play are zeroed. */
+            // RELOAD copies a per-frame spill slot into a register, SPILL the reverse. The
+            // type byte gives the class and, for a 128-bit vector, whether the upper lane
+            // travels too. Slots are private per frame and every slot a function RELOADs is
+            // zeroed on entry: a well-formed module always SPILLs first, but the format
+            // does not enforce it and the alternative is reading host stack residue. The
+            // pre-scan records the high-water mark so only slots in play are zeroed.
             EirType ty = (EirType)(cur_u8(co) & 0xf);
             unsigned rs[1];
             read_regs(cr, 1, rs);
@@ -1808,7 +1859,7 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
                     } else {
                         spill_lo[slot] = R->i[r];
                     }
-                } else { /* EIR_OP_RELOAD */
+                } else { // EIR_OP_RELOAD
                     if (is_vec) {
                         R->v[r] = spill_lo[slot];
                         if (is_v128)
@@ -1828,20 +1879,17 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
     return eir_fail(err, errlen, "internal: unhandled EIR format");
 }
 
-/* ---- Parse ----------------------------------------------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 int eir_module_parse(const uint8_t* pay, size_t pay_size, EirModule* m, char* err, size_t errlen) {
     memset(m, 0, sizeof(*m));
 
-    /* The load-time gate (ADR 0006 §2). Every consumer — interpreter, x64 JIT,
-     * a64 JIT — reaches its module through this function, so validating here is
-     * what makes the check set engine-independent: the JIT-compile-failure
-     * fallback in src/ember_player_eir.c cannot be used to pick a weaker
-     * decoder, because both sides are downstream of this call.
-     *
-     * It also owns the header checks this function used to repeat (magic,
-     * version, the pools+table+streams size equality, entry_func) — a second
-     * copy is the drift ADR 0006 exists to remove. Everything below may
-     * therefore treat the header and the function table as well-formed. */
+    // The load-time gate (ADR 0006 §2). Every consumer — interpreter, x64 JIT, a64 JIT —
+    // reaches its module through here, which is what makes the check set
+    // engine-independent: the JIT-compile-failure fallback in src/ember_player_eir.c
+    // cannot pick a weaker decoder because both sides are downstream of this call. It also
+    // owns the header checks (magic, version, size equality, entry_func), so everything
+    // below may treat the header and function table as well-formed.
     if (eir_validate_payload(pay, pay_size, NULL, err, errlen, NULL) != 0)
         return -1;
 
@@ -1900,6 +1948,8 @@ int eir_module_parse(const uint8_t* pay, size_t pay_size, EirModule* m, char* er
     return 0;
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 void eir_module_free(EirModule* m) {
     free(m->f64_pool);
     free(m->f32_pool);
@@ -1907,12 +1957,11 @@ void eir_module_free(EirModule* m) {
     m->f32_pool = NULL;
 }
 
-/* ---- Execute --------------------------------------------------------------- */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Build (once, cached in fb[fi]) the block-start table for function fi: a linear pre-scan
+// recording each block's start offset in all three streams. Mirrors the validator's block
+// accounting — a new block begins after every non-final terminator.
 
-/* Build (once, cached in fb[fi]) the block-start table for function fi: a linear
- * pre-scan recording each basic block's start offset in all three streams.
- * Mirrors the validator's block accounting — a new block begins after every
- * non-final terminator. */
 static int build_blocks(const EirModule* m, uint32_t fi, EirExecCtx* ctx, FnBlocks* fb, char* err, size_t errlen) {
     if (fb[fi].built)
         return 0;
@@ -1972,11 +2021,12 @@ static int build_blocks(const EirModule* m, uint32_t fi, EirExecCtx* ctx, FnBloc
     return 0;
 }
 
-/* Execute one function to its `ret`, following control flow. R is pre-populated
- * with the callee's parameters (the pinned base plus any marshalled arguments);
- * internal calls recurse through eir_step -> here with a fresh register file.
- * The alloca stack pointer is saved on entry and restored on exit, so stack
- * slots are a proper per-frame allocation. */
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Execute one function to its `ret`, following control flow. R is pre-populated with the
+// callee's parameters; internal calls recurse through eir_step back to here with a fresh
+// register file. The alloca stack pointer is saved on entry and restored on exit, making
+// stack slots a proper per-frame allocation.
+
 static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Regs* R, FnBlocks* fb, char* err,
                             size_t errlen) {
     if (fi >= m->func_count)
@@ -1987,14 +2037,13 @@ static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Re
     memcpy(&fe, m->ftab + (size_t)fi * sizeof(fe), sizeof(fe));
     uint32_t(*bstart)[3] = fb[fi].bstart;
     uint32_t nblk = fb[fi].nblk;
-    uint32_t saved_sp = ctx->alloca_sp; /* per-frame alloca discipline */
+    uint32_t saved_sp = ctx->alloca_sp; // per-frame alloca discipline
 
-    /* Per-frame register spill slots (v3). A well-formed module always SPILLs a
-     * slot before it RELOADs it, but the format does not require it and a crafted
-     * one will not: an unpaired RELOAD would hand the guest whatever the C stack
-     * left here. Zero the slots the pre-scan saw RELOADed — a function that never
-     * reloads (the overwhelming majority) pays nothing, and the JIT prologues do
-     * the same so both engines read the same value (issue #123). */
+    // Per-frame spill slots. A well-formed module always SPILLs before it RELOADs, but
+    // the format does not require it and a crafted one will not: an unpaired RELOAD would
+    // hand the guest whatever the C stack left here. Zeroing only the slots the pre-scan
+    // saw RELOADed costs nothing for the majority that never reload, and the JIT prologues
+    // do the same so both engines read the same value.
     uint64_t spill_lo[EIR_SPILL_SLOTS_MAX];
     uint64_t spill_hi[EIR_SPILL_SLOTS_MAX];
     if (fb[fi].nreload) {
@@ -2004,7 +2053,7 @@ static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Re
 
     uint32_t blk = 0;
     uint64_t guard = 0;
-    const uint64_t GUARD_MAX = (uint64_t)1 << 40; /* runaway backstop (per call) */
+    const uint64_t GUARD_MAX = (uint64_t)1 << 40; // runaway backstop (per call)
     for (;;) {
         Cur co, cr, ci;
         uint32_t ops_end = fe.ops_off + fe.ops_len;
@@ -2023,7 +2072,7 @@ static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Re
             if (ctx->progress_interval && (ctx->instr_count % ctx->progress_interval) == 0)
                 fprintf(stderr, "[eir progress] %llu instrs, func=%u blk=%u alloca_sp=0x%x\n",
                         (unsigned long long)ctx->instr_count, fi, blk, ctx->alloca_sp);
-            /* Debug: restrict trace output to [trace_from, trace_cap] window. */
+            // Debug: restrict trace output to the [trace_from, trace_cap] window.
             FILE* saved_trace = ctx->trace;
             if (ctx->trace
                 && ((ctx->trace_from && ctx->instr_count < ctx->trace_from)
@@ -2031,9 +2080,8 @@ static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Re
                 ctx->trace = NULL;
             if (ctx->trace)
                 fprintf(ctx->trace, "#%llu b%u\n", (unsigned long long)ctx->instr_count, blk);
-            /* A run of phi moves applies as a parallel copy: buffer them, and
-             * flush (write all destinations) as soon as a non-move instruction —
-             * always the block terminator — is reached. */
+            // A run of phi moves applies as a parallel copy: buffer them and flush all
+            // destinations as soon as a non-move instruction (always the terminator) hits.
             uint8_t opb = (co.p < co.end) ? *co.p : 0xff;
             int is_move = (opb == EIR_OP_MOV || opb == EIR_OP_MOV_IMM);
             if (!is_move && pending.n)
@@ -2047,7 +2095,7 @@ static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Re
                 return -1;
             }
             if (t == 1) {
-                if (next == -1) { /* ret */
+                if (next == -1) { // ret
                     ctx->alloca_sp = saved_sp;
                     return 0;
                 }
@@ -2056,9 +2104,8 @@ static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Re
                     return eir_fail(err, errlen, "reached unreachable");
                 }
                 if (next == -3) {
-                    /* EIR_OP_TRAP: the lift proved it cannot model this path
-                     * (issue #86). Abort loudly — never continue with values
-                     * the lift could not justify. */
+                    // EIR_OP_TRAP: the lift proved it cannot model this path. Abort
+                    // loudly — never continue with values the lift could not justify.
                     ctx->alloca_sp = saved_sp;
                     return eir_fail(err, errlen, "reached trap");
                 }
@@ -2073,17 +2120,19 @@ static int eir_run_function(const EirModule* m, uint32_t fi, EirExecCtx* ctx, Re
     }
 }
 
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 int eir_exec(const EirModule* m, uint32_t fi, EirExecCtx* ctx, char* err, size_t errlen) {
     if (fi >= m->func_count)
         return eir_fail(err, errlen, "function index out of range");
-    /* Cache one block table per function for the whole run (functions are
-     * re-entered many times across the render). */
+    // Cache one block table per function for the whole run; functions are re-entered many
+    // times across a render.
     FnBlocks* fb = calloc(m->func_count, sizeof(FnBlocks));
     if (!fb)
         return eir_fail(err, errlen, "out of memory (block cache)");
 
-    /* Top-level register file: the pinned flat-memory base holds linear address
-     * 0; the entry takes no value parameters (only the mem base). */
+    // Top-level register file: the pinned flat-memory base holds linear address 0, and
+    // the entry takes no value parameters.
     Regs R;
     memset(&R, 0, sizeof(R));
     R.i[EIR_INT_BUDGET] = 0;
