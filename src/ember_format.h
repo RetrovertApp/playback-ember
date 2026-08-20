@@ -5,12 +5,12 @@
 // Ember file magic and version
 #define EMBER_MAGIC 0x52424D45 // "EMBR" little-endian
 // v4: the WASM section is gone; EIR is the sole code section and carries the
-// runtime layout header that used to live in the WASM one (ADR 0005, issue #64).
-// v5: engine_id is reserved-must-be-zero (ADR 0006 §8).
+// runtime layout header that used to live in the WASM one.
+// v5: engine_id is reserved-must-be-zero.
 #define EMBER_VERSION 5
 
 // The container is forward-compatible: a reader accepts any version up to its own and skips
-// unknown section types (ADR 0006 §7). Only a *newer* file is rejected.
+// unknown section types. Only a *newer* file is rejected.
 //
 // engine_id held the generator id through v4 and was read by nobody, so the must-be-zero
 // rule needs this floor rather than a bare `!= 0` check.
@@ -42,7 +42,7 @@
 //   jingler       "                                             yes
 //   sointu        "                                             yes
 //   kklangzeug    0% until the end, then all of it              no
-//   oidos         "  (tone-major render; see the doc below)     no
+//   oidos         "  (tone-major render)                        no
 //   mentor_synth  whole buffer written in the first 30 ms of a
 //                 3.25 s render, then untouched — anomalous,
 //                 not understood, treated as non-incremental    no
@@ -55,7 +55,6 @@
 //
 // Unknown generators default to non-incremental: that costs a wait, whereas the wrong
 // guess the other way plays unrendered silence.
-// See docs/history/2026-07-28-oidos-render-shape.md.
 static inline int ember_gen_is_incremental(u32 generator_id) {
     return generator_id == EMBER_GEN_4KLANG || generator_id == EMBER_GEN_JINGLER || generator_id == EMBER_GEN_SOINTU;
 }
@@ -66,7 +65,7 @@ static inline int ember_gen_is_incremental(u32 generator_id) {
 #define EMBER_SECT_BCOD 0x444F4342 // "BCOD"
 #define EMBER_SECT_PDAT 0x54414450 // "PDAT"
 #define EMBER_SECT_TRAK 0x4B415254 // "TRAK" — decoded tracker model (optional; see decode_tracker drivers)
-#define EMBER_SECT_EIR 0x30524945  // "EIR0" — custom register IR code payload (ADR 0005)
+#define EMBER_SECT_EIR 0x30524945  // "EIR0" — custom register IR code payload
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // File header
@@ -138,10 +137,10 @@ typedef struct {
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // TRAK section — decoded tracker model (optional; tracker generators emit it)
 //
-// A self-contained, generator-agnostic decode of the synth's pattern/order data (see
-// docs/design/playback-metadata-scopes.md): the host reads the order list and pattern rows
-// directly, with zero knowledge of 4klang's byte layout. Purely additive — older readers
-// skip the unknown section, and a TRAK-less file just has no section. No version bump.
+// A self-contained, generator-agnostic decode of the synth's pattern/order data: the host
+// reads the order list and pattern rows directly, with zero knowledge of 4klang's byte
+// layout. Purely additive — older readers skip the unknown section, and a TRAK-less file
+// just has no section. No version bump.
 //
 // On-disk layout: Ember_TrakHeader, then
 //   u8          order_list[track_count * order_len]   // [track*order_len + pos]
@@ -170,7 +169,7 @@ typedef struct {
 } Ember_TrakHeader;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// EIR section — custom register IR code payload (ADR 0005)
+// EIR section — custom register IR code payload
 //
 // The sole code section. On disk: Ember_EirHeader followed by the serializer's wire format
 // (what eir_module_parse consumes). The header carries the flat-memory layout a player must
@@ -182,7 +181,7 @@ typedef struct {
     u32 flat_region_size; // total bytes needed for the flat memory region
     u32 output_va;        // VA where audio output is written (offset into flat memory)
     u32 initial_esp;      // initial ESP value (stack pointer in flat memory)
-    // Per-channel scope layout (ADR 0002). The lifted code writes each channel's
+    // Per-channel scope layout. The lifted code writes each channel's
     // contribution into a full-length int16 buffer during render; these fields let the
     // player read channel c back as scope[c][frame]. 4klang taps every instrument's
     // post-pan stereo slot; Oidos taps every track (per-track f64 accumulator shadow,

@@ -49,7 +49,7 @@ typedef struct {
     u32 flat_base_va;
     u32 flat_region_size;
 
-    // EIR — custom register-IR code payload (EIR0 section; ADR 0005), the sole code
+    // EIR — custom register-IR code payload (EIR0 section), the sole code
     // section. eir_section is the owned decompressed buffer (freed by ember_free), NULL
     // if absent; eir_data/eir_size point at the serializer wire format inside it (past
     // Ember_EirHeader), which eir_module_parse consumes.
@@ -62,7 +62,7 @@ typedef struct {
     u32 eir_output_va;
     u32 eir_initial_esp;
     u32 eir_cursor_va; // live output write cursor (see Ember_EirHeader.cursor_va)
-    // Per-channel scope layout (ADR 0002), copied from the EIR header. All zero
+    // Per-channel scope layout, copied from the EIR header. All zero
     // when the song exposes no per-channel scopes (master scope only).
     u32 eir_scope_channel_count;  // number of per-channel buffers (0 = none)
     u32 eir_scope_channel_width;  // samples per channel frame (int16): 2 = stereo, 1 = mono

@@ -1,5 +1,5 @@
 // ISA-independent half of the EIR JIT (see the header). Lifted verbatim out of the x64 backend when the
-// AArch64 backend landed (issue #65): the runtime math decides the rendered audio and the flat-region
+// AArch64 backend landed: the runtime math decides the rendered audio and the flat-region
 // memory model decides what faults, so neither may exist twice with a chance to drift.
 
 #include "ember_eir_jit_rt.h"
@@ -119,7 +119,7 @@ double eir_jit_callee(int callee, double a, double b) {
         case EIR_CALL_TRUNC:
             return trunc(a);
         case EIR_CALL_ROUND:
-            // llvm.round's lowered form, matching the interpreter (issue #73).
+            // llvm.round's lowered form, matching the interpreter.
             return jit_round_llvm_x86(a);
         case EIR_CALL_NEARBYINT:
             return nearbyint(a);
@@ -161,10 +161,10 @@ void eir_jit_set_alloca(uint64_t sp, uint64_t limit) {
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Guard-reserved flat memory (ADR 0005 §5). EIR_JIT_RESERVE / EIR_JIT_GUARD / EIR_JIT_MAX_ACCESS live in
+// Guard-reserved flat memory. EIR_JIT_RESERVE / EIR_JIT_GUARD / EIR_JIT_MAX_ACCESS live in
 // ember_eir_jit.h next to EirJitMem — the fault test asserts against the same numbers.
 //
-// PROT_NONE guard bands surround the 4 GiB window (issue #76). Folded [base_reg + va + disp] addressing
+// PROT_NONE guard bands surround the 4 GiB window. Folded [base_reg + va + disp] addressing
 // computes the UN-wrapped 64-bit sum: with va in [0, 2^32) and disp in [-2^31, 2^31) the first byte touched
 // stays inside [-2 GiB, 4 GiB + 2 GiB), so an access whose u32 sum would wrap faults on a guard band —
 // where the interpreter's mem_ok bound check hard-fails.
@@ -172,7 +172,7 @@ void eir_jit_set_alloca(uint64_t sp, uint64_t limit) {
 // The bands are asymmetric because that interval bounds the FIRST byte only. The bottom is exact: the
 // largest negative displacement reaches base - 2 GiB. The top is not: the maximum sum is
 // base + (2^32 - 1) + (2^31 - 1) = base + 6 GiB - 2, and a 16-byte access there runs 14 bytes past
-// base + 6 GiB, so the top band is EIR_JIT_MAX_ACCESS taller (page-rounded). Issue #121.
+// base + 6 GiB, so the top band is EIR_JIT_MAX_ACCESS taller (page-rounded).
 
 int eir_jit_mem_reserve(EirJitMem* mem, uint64_t usable, char* err, size_t errlen) {
     memset(mem, 0, sizeof(*mem));

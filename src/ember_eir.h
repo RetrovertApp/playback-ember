@@ -3,12 +3,12 @@
 // Single source of truth for the EIR wire format: section header, register budget,
 // opcode/type/predicate/callee enums, mnemonic tables. Serializer and validator both
 // include it, so the two cannot drift. Kept dependency-free (only <stdint.h>) so the
-// C player can reuse it verbatim. Prose spec: docs/design/eir-format-v0.md.
+// C player can reuse it verbatim.
 //
 // Version history: v0 single-function 4klang op set; v1 multi-function kklangzeug (entry
 // index, params stream, CALL_INTERNAL, ALLOCA, fshl/fshr/freeze/udiv family); v2 vectors;
 // v3 spills; v4 FMIN/FMAX; v5 TRAP. No backward-compatibility promise — breaking changes
-// bump EIR_VERSION and the corpus is re-ripped (ADR 0005).
+// bump EIR_VERSION and the corpus is re-ripped.
 
 #include <stdint.h>
 
@@ -28,7 +28,7 @@ extern "C" {
 
 #define EIR_VERSION 5
 
-// Fixed offline register budget (ADR 0005). Physical registers are 0..budget-1; INT
+// Fixed offline register budget. Physical registers are 0..budget-1; INT
 // register EIR_INT_BUDGET (14) is the pinned flat-memory base and encoding 15 is
 // reserved. Over-budget functions (29% of the 4klang corpus) spill: the serializer
 // reserves the top few colors of the class as reload scratch and emits explicit
@@ -659,9 +659,9 @@ static inline const char* eir_callee_name(uint8_t c) {
 // The three per-instruction byte kinds are split into separate streams rather than
 // interleaved: that groups low-entropy structural bytes away from high-entropy
 // register/immediate bytes so zstd finds longer matches, which the spike measured as the
-// difference between beating and losing to the old wasm payload (ADR 0005 makes
-// byte-stream regularity a format requirement). The streams never desync because byte
-// counts are fully determined by the opcode and its structural bytes.
+// difference between beating and losing to the old wasm payload (byte-stream regularity
+// is a format requirement). The streams never desync because byte counts are fully
+// determined by the opcode and its structural bytes.
 //
 // Header/table fields are little-endian; imms are LEB128; regs pack two 4-bit nibbles
 // per byte.

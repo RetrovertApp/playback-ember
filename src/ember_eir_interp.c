@@ -1,6 +1,6 @@
 // Reference interpreter for the Ember register IR: executes an EIR section one
 // instruction at a time against a flat, base-relative memory region. It is the
-// correctness anchor for the JIT backends (ADR 0005) — what this renders is by
+// correctness anchor for the JIT backends — what this renders is by
 // definition the right answer, and a backend is correct exactly when it matches within
 // the audio epsilons.
 //
@@ -443,7 +443,7 @@ static V128 imm_v128(const EirModule* m, Cur* ci) {
 // are exactly rounded, so libm is bit-identical. sin/cos/exp2/log2 ship the same inline
 // polynomials the lifter bakes in (x86_lift.cpp build_inline_*) so a module serialized
 // without inline-math folding still renders faithfully; pow and the rest defer to libm.
-// Cross-ISA bit-identity is not promised (ADR 0005 §7) — audio epsilons govern.
+// Cross-ISA bit-identity is not promised — audio epsilons govern.
 //
 // round_llvm_x86 is llvm.round as LLVM lowers it on x86, there being no half-away
 // instruction: trunc(x + copysign(0.5, x)). It disagrees with libm round() at the largest
@@ -1884,7 +1884,7 @@ static int eir_step(const EirModule* m, Cur* co, Cur* cr, Cur* ci, int exec, Eir
 int eir_module_parse(const uint8_t* pay, size_t pay_size, EirModule* m, char* err, size_t errlen) {
     memset(m, 0, sizeof(*m));
 
-    // The load-time gate (ADR 0006 §2). Every consumer — interpreter, x64 JIT, a64 JIT —
+    // The load-time gate. Every consumer — interpreter, x64 JIT, a64 JIT —
     // reaches its module through here, which is what makes the check set
     // engine-independent: the JIT-compile-failure fallback in src/ember_player_eir.c
     // cannot pick a weaker decoder because both sides are downstream of this call. It also

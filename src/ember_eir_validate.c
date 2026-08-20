@@ -4,9 +4,9 @@
 // branch targets land in range, register fields stay in class budget, pool indices
 // resolve. Any mismatch is a hard error; the decoder never guesses past a malformed byte.
 //
-// The single implementation of the check set (ADR 0006 §2), in C so the shipping player
-// can link it. Failure is a sticky flag in VState rather than an exception: every reader
-// and check no-ops once it is set, so the decode unwinds by falling through. Loops over
+// The single implementation of the check set, in C so the shipping player can link it.
+// Failure is a sticky flag in VState rather than an exception: every reader and check
+// no-ops once it is set, so the decode unwinds by falling through. Loops over
 // file-derived counts MUST test it explicitly or a corrupt count spins.
 //
 // CLI wrapper: tools/ember_eir_dump.c. Negative-path tests: tests/test_eir_decode.cpp.
@@ -167,7 +167,7 @@ static int reg_field_legal(const VState* v, unsigned r) {
 //
 // `n` is file-derived and its arithmetic can underflow (operand count minus immediate
 // count), so it is bounded against the destination BEFORE the read — that underflow is
-// exactly the smash ADR 0006 records.
+// exactly the smash this guards against.
 
 static void read_regs(VState* v, Cur* c, unsigned n, unsigned* rs) {
     unsigned bytes, i, got = 0;

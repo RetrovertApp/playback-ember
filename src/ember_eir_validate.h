@@ -5,8 +5,8 @@
 // the three byte streams is consumed exactly to its recorded length, and the block count
 // matches the function table.
 //
-// Pure C because the shipping player links it — `play_eir` carries no libstdc++ (ADR
-// 0006 §2) — and it is the only copy of the check set, since a second would drift.
+// Pure C because the shipping player links it — `play_eir` carries no libstdc++ — and it
+// is the only copy of the check set, since a second would drift.
 // The disassembler is a separate TU reached only through EirDisasmSink below, so linking
 // the checks alone never pulls in text composition.
 //
@@ -31,7 +31,7 @@ typedef struct {
     uint64_t spill_ops;   // FMT_SPILL (RELOAD/SPILL) instructions — 0 if the payload never spilled
 } EirValidateSummary;
 
-// Bounds on the two file-derived sizes both JITs consume unchecked (ADR 0006 §9).
+// Bounds on the two file-derived sizes both JITs consume unchecked.
 // Neither can be measured against the real flat region — this validator sees the wire
 // payload only, and `flat_region_size` lives in the stripped Ember_EirHeader — so each
 // is bounded by the largest value any engine could honour.

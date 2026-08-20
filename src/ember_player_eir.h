@@ -1,4 +1,4 @@
-// Ember player for the EIR section payload (ADR 0005) — the shipping player.
+// Ember player for the EIR section payload — the shipping player.
 //
 // Links only the C runtime, zstd (container decompression) and libm: no external SDK,
 // no LLVM.
@@ -13,7 +13,6 @@
 typedef struct EirPlayerState EirPlayerState;
 
 // What live-visualization data this song exposes.
-// Contract: docs/design/playback-metadata-scopes.md.
 typedef struct {
     bool has_tracker;    // tracker/pattern model available (4klang TRAK section)
     u32 channel_count;   // per-channel scopes available; 0 = master only

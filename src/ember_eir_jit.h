@@ -4,7 +4,7 @@
 // JIT API for the Ember register IR (EIR), shared by every per-ISA backend
 // (ember_eir_jit.c = x86-64, ember_eir_jit_a64.c = AArch64).
 //
-// ADR 0005 macro-assembler: one linear pass, one IR op -> one short fixed native
+// A macro-assembler: one linear pass, one IR op -> one short fixed native
 // sequence against a static register role table. No IR->IR transform and no
 // compile-time regalloc — the serializer already colored the module to the fixed
 // EIR budget, so the backend just pins EIR registers onto physical roles (x64
@@ -12,19 +12,19 @@
 //
 // The reference interpreter (ember_eir_interp.c) is the correctness anchor: the
 // JIT must render bit-for-bit the way it does, within the audio epsilons. There
-// is deliberately no in-band trace mode (issue #74) — the one compile path is the
+// is deliberately no in-band trace mode — the one compile path is the
 // max-performance path; divergence is debugged outside codegen (snapshot compare
 // to localize, then Unicorn lockstep).
 //
-// Memory model (ADR 0005 §5, issue #76): a flat region indexed by 32-bit virtual
-// address, carved out of a 4 GiB reservation flanked by PROT_NONE guards — 2 GiB
-// below, 2 GiB plus one widest access above (issue #121). Loads/stores fold the
+// Memory model: a flat region indexed by 32-bit virtual address, carved out of a
+// 4 GiB reservation flanked by PROT_NONE guards — 2 GiB below, 2 GiB plus one
+// widest access above. Loads/stores fold the
 // displacement as an UN-wrapped 64-bit `base + u32 + disp32`, so any sum outside
 // [0, 4 GiB) faults on a guard instead of corrupting the host — the same accesses
 // the interpreter's bound check hard-fails. Code pages are W^X.
 //
 // Internal calls (FMT_CALL_INTERNAL) use a caller-saves convention trimmed to the
-// per-function used-register counts (EirFuncEntry.int_regs/vec_regs, issue #76):
+// per-function used-register counts (EirFuncEntry.int_regs/vec_regs):
 // caller spills its used registers, marshals args positionally into the callee's
 // parameter registers, restores after; the callee's prologue zeroes its own
 // non-parameter used registers. Together that mirrors the interpreter's
@@ -73,8 +73,7 @@ extern "C" {
 #define EIR_JIT_RESERVE ((uint64_t)4 << 30) // 4 GiB: the whole u32 VA space
 #define EIR_JIT_GUARD ((uint64_t)2 << 30)   // bottom band, and the base of the top one
 // Widest single access any backend emits: 16 bytes (x64 movups, a64 ldr q). The top band carries
-// this much extra so the LAST byte of the highest foldable access is still inside the reservation
-// (issue #121).
+// this much extra so the LAST byte of the highest foldable access is still inside the reservation.
 #define EIR_JIT_MAX_ACCESS 16u
 typedef struct {
     uint8_t* base;     // virtual address 0 (2 GiB into the raw reservation)

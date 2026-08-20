@@ -1,4 +1,4 @@
-// AArch64 (NEON) JIT backend for the Ember register IR — the a64 half of ADR 0005 §3, mirroring
+// AArch64 (NEON) JIT backend for the Ember register IR, mirroring
 // tools/ember_eir_jit.c op for op: each IR op lowers to one short fixed sequence in a single linear pass,
 // with EIR registers pinned onto a static physical role table (the serializer already colored the module to
 // the fixed budget, so there is no register allocation here). The reference interpreter
@@ -217,13 +217,12 @@ static void addsub_reg(Asm* a, int sf, int op, int S, int Rd, int Rn, int Rm, in
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // ADD (extended register), 64-bit: `add Rd, Rn, Wm, uxtw #0`. The only extended form emitted and the only
 // one needed: every host pointer built here is the flat base plus a guest VA, and UXTW is what bounds that
-// VA to the 4 GiB window (issue #119). Rn == 31 means SP, so never call this with Rn == ZR.
+// VA to the 4 GiB window. Rn == 31 means SP, so never call this with Rn == ZR.
 //
 // Unlike the UXTW in `ldst_reg` this one is NOT free: an A76 ALU op carrying an extend is 2 cycles where
 // the shifted form with shift 0 is 1, and the two call sites are the whole of a64's measured 0.8-1.8%
-// regression (the addressing mode alone measures -0.03%; see
-// docs/history/2026-08-02-base-narrowing-as-landed.md). The recovery is to narrow inside `mem_addr`
-// (`sf = 0`) so both callers can go back to the plain shifted add; not attempted with #119.
+// regression (the addressing mode alone measures -0.03%). The recovery is to narrow inside `mem_addr`
+// (`sf = 0`) so both callers can go back to the plain shifted add; not attempted yet.
 
 static void add_uxtw(Asm* a, int Rd, int Rn, int Rm) {
     e32(a, (1u << 31) | (0x0Bu << 24) | (1u << 21) | ((uint32_t)Rm << 16) | (0x2u << 13) // option = UXTW
@@ -400,7 +399,7 @@ static void ldst_uimm(Asm* a, int size, int V, int opc, int Rt, int Rn, uint32_t
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Register-offset form [Rn, Wm, UXTW #0] (option = 0x2). UXTW rather than LSL costs nothing — same
 // instruction, same latency — and zero-extends the 32-bit Wm, which keeps a guest-chosen offset inside the
-// 4 GiB window (issue #119).
+// 4 GiB window.
 
 static void ldst_reg(Asm* a, int size, int V, int opc, int Rt, int Rn, int Rm) {
     e32(a, ((uint32_t)size << 30) | (0x7u << 27) | ((uint32_t)V << 26) | ((uint32_t)opc << 22) | (1u << 21)
@@ -2046,11 +2045,11 @@ static int flush_phi(Ctx* c, Mov* mv, unsigned n) {
 // register and returns it; the caller indexes [x28 + w<that>, uxtw], and that UXTW is where the sum wraps
 // to u32. The address formed is therefore exactly the interpreter's `(uint32_t)(base + disp)`
 // (ember_eir_interp.c:1084) — a divergence x64 still has, because it can only narrow the base and folds
-// disp32 into a 64-bit sum on top (issue #119, ADR 0006 §3). Two things ride past that wrap rather than
-// through it, both bounded: an access folded onto the flat pointer, whose scaled imm12 lands on an
-// already-wrapped pointer (mem_ref_fptr documents that residue), and a MEMSET's fill, which walks forward
-// from a wrapped start for its whole length (length bound is #130). Only the address scratch registers are
-// touched, so a staged store value in S1G survives.
+// disp32 into a 64-bit sum on top. Two things ride past that wrap rather than through it, both bounded: an
+// access folded onto the flat pointer, whose scaled imm12 lands on an already-wrapped pointer
+// (mem_ref_fptr documents that residue), and a MEMSET's fill, which walks forward from a wrapped start for
+// its whole length (the length is separately bounded). Only the address scratch registers are touched, so
+// a staged store value in S1G survives.
 static int mem_addr(Ctx* c, int has_base, unsigned basereg, int64_t disp);
 
 // Where one access lands: either the register-offset form this backend has always used, or an offset off
@@ -2083,7 +2082,7 @@ static int fptr_off_fits(int64_t d, unsigned nbytes) {
 // off that one base, required non-negative and inside the scaled imm12, riding on top of the wrapped
 // pointer in 64 bits. That leaves the one residue x64 has everywhere: an access at most imm12*size past a
 // pointer anchored just under 4 GiB reaches past the window instead of wrapping into it, which the guard
-// band faults on (issue #119).
+// band faults on.
 
 static int mem_ref_fptr(Ctx* c, unsigned basereg, int64_t disp, unsigned nbytes, MemRef* out) {
     if (basereg >= 16 || basereg >= NINT || nbytes == 0)
@@ -3954,7 +3953,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             int va = mem_addr(c, has_base, has_base ? rs[0] : 0, disp);
             if (c->failed)
                 return -1;
-            add_uxtw(&c->a, S2G, HB, va); // host pointer; uxtw bounds the VA (issue #119)
+            add_uxtw(&c->a, S2G, HB, va); // host pointer; uxtw bounds the VA
             uint8_t b = (uint8_t)(val & 0xff);
             uint64_t pat8 = 0;
             for (int i = 0; i < 8; i++)
@@ -4167,7 +4166,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             JV128 idx;
             memcpy(&idx.lo, ib, 8);
             memcpy(&idx.hi, ib + 8, 8);
-            // Pooled, so #87 keeps a hot loop's index vector resident and the shuffle collapses to the
+            // Pooled, so a hot loop's index vector stays resident and the shuffle collapses to the
             // single TBL.
             int ir = vec_const_reg(c, VC0, idx);
             if (has_src1) {
@@ -4338,8 +4337,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return fail(c, "EIR spill/reload ran past stream end");
             if (slot >= EIR_SPILL_SLOTS_MAX)
                 return fail(c, "EIR spill slot index out of range");
-            // Recorded in the block pre-scan, consumed by the prologue's zeroing of the reloaded slots
-            // (issue #123).
+            // Recorded in the block pre-scan, consumed by the prologue's zeroing of the reloaded slots.
             if (op == EIR_OP_RELOAD && slot + 1 > c->nreload)
                 c->nreload = (unsigned)slot + 1;
             if (!emit)
@@ -4423,7 +4421,7 @@ static int emit_function(Ctx* c, const EirFuncEntry* fep, const int* int_param, 
             vzero(a, (int)i);
     // Zero the spill slots this function RELOADs. `sub sp, sp, #FRAME_BYTES` leaves the slot area holding
     // whatever the C stack had there, so an unpaired RELOAD would read it back into a guest register. The
-    // interpreter zeroes the same prefix, so the two engines agree (issue #123).
+    // interpreter zeroes the same prefix, so the two engines agree.
     for (unsigned s = 0; s < c->nreload; s++) {
         str_x_sp(a, 31, SPILL_OFF + (int32_t)s * 16); // xzr
         str_x_sp(a, 31, SPILL_OFF + (int32_t)s * 16 + 8);

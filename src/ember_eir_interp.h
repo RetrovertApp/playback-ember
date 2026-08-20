@@ -2,7 +2,7 @@
 #define EMBER_EIR_INTERP_H
 
 // Reference interpreter for the Ember register IR — the correctness anchor every EIR
-// backend is checked against (ADR 0005). Links only the C runtime + libm; the caller
+// backend is checked against. Links only the C runtime + libm; the caller
 // supplies the already-decompressed EIR payload.
 //
 // Wire format is the shared spec in ember_eir.h. Two register files (INT / VEC) mirror

@@ -88,7 +88,7 @@ static u8* sect_materialize(const u8* data, u32 type, u32* out_size) {
 //
 // META is optional, so a malformed one is ignored (song->meta stays zeroed) rather than
 // failing the load — same path as a too-short META, pinned by
-// tests/test_ember_reader_bounds.c. The song stays readable-but-unrunnable (ADR 0006 §7).
+// tests/test_ember_reader_bounds.c. The song stays readable-but-unrunnable.
 // Zero means "not applicable" throughout Ember_Meta, so only nonzero garbage is rejected.
 static int meta_dims_sane(const Ember_Meta* m) {
     if (m->sample_rate > 768000 || m->num_channels > 8)
@@ -173,7 +173,7 @@ static i32 ember_parse_owned(Ember_Song* song) {
         fprintf(stderr, "Not an Ember file (bad magic)\n");
         goto fail;
     }
-    // Compatible in one direction only (ADR 0006 §7): older files load (sect_entry skips
+    // Compatible in one direction only: older files load (sect_entry skips
     // unknown section types), a newer file is rejected rather than half-understood.
     if (hdr->version > EMBER_VERSION) {
         fprintf(stderr, "Ember: file version %u is newer than this reader (%u)\n", hdr->version, EMBER_VERSION);
@@ -259,7 +259,7 @@ static i32 ember_parse_owned(Ember_Song* song) {
         }
     }
 
-    // EIR — custom register-IR code payload (ADR 0005), the sole code section. Decompressed
+    // EIR — custom register-IR code payload, the sole code section. Decompressed
     // into an owned buffer: it is parsed in place and must outlive the file buffer. Layout
     // is Ember_EirHeader then the serializer wire format; header_size locates the payload,
     // so a later-grown header stays readable. Absence is not fatal — tools that need code

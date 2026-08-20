@@ -1,5 +1,5 @@
-// Ember player for the EIR section payload (ADR 0005), run by the dependency-free
-// interpreter or the JIT.
+// Ember player for the EIR section payload, run by the dependency-free interpreter or
+// the JIT.
 //
 // Memory model matches snapshot_eir: eir_jit_mem_reserve's guard-banded reservation
 // of the low 32-bit VA space up to the native stack ceiling, indexed directly by VA
@@ -50,12 +50,12 @@ struct EirPlayerState {
     EirModule mod;
 
     // Flat VA-indexed memory: jit_mem.base, the guard-banded 4 GiB reservation, on
-    // BOTH engine paths (ADR 0006 §4) — a header-supplied VA lands on a PROT_NONE
-    // band rather than past the end of a plain mapping, with no per-access checks.
+    // BOTH engine paths — a header-supplied VA lands on a PROT_NONE band rather than
+    // past the end of a plain mapping, with no per-access checks.
     uint8_t* mem;
     uint64_t mem_size;
 
-    // EIR JIT backend (x64 #63, a64 #65): default engine wherever EMBER_HAVE_EIR_JIT
+    // EIR JIT backend (x64, a64): default engine wherever EMBER_HAVE_EIR_JIT
     // is set. The interpreter is the anchor and the fallback for a failed compile.
     int use_jit;
     EirJitModule jit;
@@ -106,7 +106,7 @@ EirPlayerState* eir_player_create(Ember_Song* song) {
 
     state->mem_size = (uint64_t)EIR_PLAYER_PROG_TOP + EIR_PLAYER_ALLOCA_ARENA;
 
-    // One memory path for both engines (ADR 0006 §4). `mem_size` bytes are RW; the rest
+    // One memory path for both engines. `mem_size` bytes are RW; the rest
     // of the 4 GiB u32 window and the bands around it are PROT_NONE, so every VA taken
     // from the EIR header — cursor_va, output_va, scope_base_va — is contained by the OS
     // whatever it says. Pages commit lazily: this costs address space, not memory.
@@ -123,7 +123,7 @@ EirPlayerState* eir_player_create(Ember_Song* song) {
     }
 
 #if defined(EMBER_HAVE_EIR_JIT)
-    // Default engine wherever a backend exists: the single-pass JIT (ADR 0005). A failed
+    // Default engine wherever a backend exists: the single-pass JIT. A failed
     // compile falls back to the interpreter instead of failing playback; both run against
     // the reservation taken above.
     //
@@ -339,7 +339,7 @@ Ember_EirPlaybackCaps eir_player_caps(EirPlayerState* state) {
     // Set when the song carries a TRAK section; the host then reads it via
     // Ember_Song.tracker / ember_tracker_position.
     caps.has_tracker = state->song->has_tracker != 0;
-    // Per-channel scopes (ADR 0002/0003): the taps are ordinary IR code and render like
+    // Per-channel scopes: the taps are ordinary IR code and render like
     // the mix; the ripper records the layout in the EIR header.
     caps.channel_count = state->song->eir_scope_channel_count;
     caps.channel_width = state->song->eir_scope_channel_width;

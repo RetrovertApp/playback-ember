@@ -1,11 +1,11 @@
 // x64 (SSE2) JIT backend for the Ember register IR.
 //
-// ADR 0005 macro-assembler: each IR op lowers to one short fixed x86-64 sequence in a
+// A macro-assembler: each IR op lowers to one short fixed x86-64 sequence in a
 // single linear pass, EIR registers pinned onto a static physical role table (no
 // compile-time regalloc — the serializer already colored to the fixed budget). The
 // reference interpreter (ember_eir_interp.c) is the correctness anchor; this backend must
-// reproduce its per-op semantics. No in-band trace mode by design (issue #74): the single
-// compile path is the max-performance path, and divergence is debugged outside codegen.
+// reproduce its per-op semantics. No in-band trace mode by design: the single compile
+// path is the max-performance path, and divergence is debugged outside codegen.
 //
 // Register roles (System V x86-64):
 //   r15         : pinned flat-memory base (host pointer to virtual address 0)
@@ -19,11 +19,10 @@
 // The EIR mem-base register (index == int_budget) always reads 0; folded accesses add r15
 // at the machine level so a computed pointer is a plain VA.
 //
-// Whole modules compile into ONE code buffer (issue #63): internal calls are direct rel32
-// with a caller-saves convention trimmed to each function's used-register counts
-// (issue #76), mirroring the interpreter's fresh-register-file-per-call semantics for
-// every observable register. Any op the backend cannot lower is a hard error — never a
-// silent skip (CLAUDE.md).
+// Whole modules compile into ONE code buffer: internal calls are direct rel32 with a
+// caller-saves convention trimmed to each function's used-register counts, mirroring the
+// interpreter's fresh-register-file-per-call semantics for every observable register. Any
+// op the backend cannot lower is a hard error — never a silent skip.
 
 #include "ember_eir_jit.h"
 
@@ -266,7 +265,7 @@ static void lea32_bd(Asm* a, int dst, int base, int32_t disp) {
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // lea dst, [base + idx + disp], 32-bit operand size: the whole sum truncates mod 2^32 and
-// zero-extends, matching the interpreter's u32 GEP arithmetic in one instruction (issue #76).
+// zero-extends, matching the interpreter's u32 GEP arithmetic in one instruction.
 // idx must not be rsp (never a pinned EIR register).
 static void lea32_bis(Asm* a, int dst, int base, int idx, int32_t disp) {
     rex(a, 0, dst, idx, base, 0);
@@ -288,13 +287,13 @@ static void mem_r15_idx(Asm* a, int w, int reg, int idx) {
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// [r15 + idx*1 + disp]: folded reg+disp addressing (issue #76). Callers narrow idx to u32
-// first (issue #119) so it names a VA inside the window; the `+ disp` is summed in 64 bits
-// and deliberately does NOT wrap, giving `(u32)base + disp` rather than the interpreter's
-// `(u32)(base + disp)`. The guard bands turn that 2^32 crossing into a clean fault. x64 only:
-// a64 truncates the whole sum and matches the interpreter, at ~a quarter of the cost. The top
-// band is EIR_JIT_MAX_ACCESS taller since the sum bounds only the access's first byte
-// (issue #121); see EIR_JIT_GUARD.
+// [r15 + idx*1 + disp]: folded reg+disp addressing. Callers narrow idx to u32 first so it
+// names a VA inside the window; the `+ disp` is summed in 64 bits and deliberately does
+// NOT wrap, giving `(u32)base + disp` rather than the interpreter's `(u32)(base + disp)`.
+// The guard bands turn that 2^32 crossing into a clean fault. x64 only: a64 truncates the
+// whole sum and matches the interpreter, at ~a quarter of the cost. The top band is
+// EIR_JIT_MAX_ACCESS taller since the sum bounds only the access's first byte; see
+// EIR_JIT_GUARD.
 static void modrm_r15_bd(Asm* a, int reg, int idx, int32_t disp) {
     int mod = (disp == 0) ? 0 : (disp >= -128 && disp <= 127) ? 1 : 2;
     modrm(a, mod, reg, 4);
@@ -558,7 +557,7 @@ typedef struct {
     unsigned nreload;                    // highest RELOADed spill slot + 1 (0 = never reloads)
     unsigned cur_int_regs, cur_vec_regs; // this function's used-register counts
 
-    // EFLAGS reuse across consecutive integer compares of identical operands (issue #76):
+    // EFLAGS reuse across consecutive integer compares of identical operands:
     // lower_one rolls lastcmp into lastcmp_prev at the top of every instruction, so
     // lastcmp_prev is only ever the immediately preceding instruction's compare — whose
     // setcc/store tail preserves flags — and emit_icmp_flags can skip re-emitting the cmp.
@@ -576,7 +575,7 @@ typedef struct {
     CallFixup* cfx;    // internal-call fixups, patched after all functions emit
     size_t ncfx, capcfx;
 
-    // Constant pool (issue #74): deduplicated 16-byte entries appended after the code and
+    // Constant pool: deduplicated 16-byte entries appended after the code and
     // loaded rip-relative, so hot loops never materialize FP/vector immediates through GPRs
     // or the stack.
     JV128* pool;
@@ -699,7 +698,7 @@ static void emit_branch(Ctx* c, int kind, uint32_t blk) {
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Conditional terminator: jcc t / jmp fl, with fallthrough elision (issue #74) — blocks are
+// Conditional terminator: jcc t / jmp fl, with fallthrough elision — blocks are
 // emitted in index order, so a target equal to cur+1 is the next instruction. When the TRUE
 // target falls through, the condition inverts (x86 jcc codes pair as cc^1).
 static void emit_branch_pair(Ctx* c, int cc, uint32_t t, uint32_t fl, uint32_t cur) {
@@ -765,7 +764,7 @@ static int int_operand(Ctx* c, unsigned idx, int scratch) {
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // Physical GPR to compute an INT result in: the destination itself when it is a phys reg
-// (dst-direct, issue #74), else S0G. Pair with int_result_store, a no-op in the dst-direct
+// (dst-direct), else S0G. Pair with int_result_store, a no-op in the dst-direct
 // case. Only safe for lowerings that read every source before the first write of the result.
 static int int_result_reg(Ctx* c, unsigned dst) {
     int is_base;
@@ -817,7 +816,7 @@ static void mask_reg(Ctx* c, int r, unsigned bits) {
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 // movss/movsd x, [rip+pool]: one instruction, upper lanes zeroed by the load form — replaces
-// the movabs+movq GPR round-trip (issue #74).
+// the movabs+movq GPR round-trip.
 static void set_xmm_const(Ctx* c, int x, uint64_t bits, int is32) {
     JV128 v = { is32 ? (bits & 0xffffffffu) : bits, 0 };
     sse_pool(c, is32 ? 0xF3 : 0xF2, 0x10, x, v);
@@ -880,7 +879,7 @@ static void load_vec128(Ctx* c, int into, int is_imm, unsigned regidx, JV128 imm
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Save/restore of the pinned register file around calls (trimmed, issue #76)
+// Save/restore of the pinned register file around calls (trimmed)
 //
 // VEC saves are full 128-bit so vector state survives runtime call-outs. Only the current
 // function's used-register counts are saved: the serializer guarantees every register named in
@@ -963,8 +962,8 @@ static int emit_icmp_flags(Ctx* c, uint8_t pred, unsigned oty_bits, unsigned a_r
     if (oty_bits == 32 || oty_bits == 64) {
         int w = (oty_bits == 64);
         // The preceding instruction compared the same operands and nothing since touched
-        // flags or either operand — reuse its EFLAGS instead of re-emitting the cmp
-        // (issue #76). Any predicate may consume them; only the condition code differs.
+        // flags or either operand — reuse its EFLAGS instead of re-emitting the cmp. Any
+        // predicate may consume them; only the condition code differs.
         if (c->lastcmp_prev.valid && c->lastcmp_prev.bits == oty_bits && c->lastcmp_prev.a_reg == a_reg
             && c->lastcmp_prev.b_is_imm == b_is_imm
             && (b_is_imm ? c->lastcmp_prev.b_imm == b_imm : c->lastcmp_prev.b_reg == b_reg)) {
@@ -1251,7 +1250,7 @@ static int emit_phi_move_direct(Ctx* c, const Mov* m) {
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 static int flush_phi(Ctx* c, Mov* mv, unsigned n) {
     // Emit register-direct in a dependency-safe order: a move may go now if its destination
-    // is not a source of any still-pending move (issue #74). Only a genuine cycle falls back
+    // is not a source of any still-pending move. Only a genuine cycle falls back
     // to the frame-staged two-phase copy below.
     int done[33] = { 0 };
     unsigned remaining = n;
@@ -1346,7 +1345,7 @@ typedef struct {
 } VecSrc;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
-// Packed two-operand op computed into dst directly (issue #74): the only case needing scratch
+// Packed two-operand op computed into dst directly: the only case needing scratch
 // is a non-commutative op whose dst aliases the second source. Immediate operands fold as
 // rip-relative pool memory operands (16-aligned).
 static void vec_binop_dst(Ctx* c, uint8_t pfx, uint8_t opc, unsigned dst, const VecSrc* a, const VecSrc* b,
@@ -1515,7 +1514,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
     *is_term = 0;
 
     // Roll the compare-flags state forward: only the compare set by the IMMEDIATELY preceding
-    // instruction is reusable (issue #76).
+    // instruction is reusable.
     c->lastcmp_prev = c->lastcmp;
     c->lastcmp.valid = 0;
 
@@ -1688,7 +1687,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (rvec && dst >= NINT_SLOT)
                 return fail(c, "EIR value dst vec register over budget");
 
-            // --- integer binary ops (dst-direct, issue #74) ---
+            // --- integer binary ops (dst-direct) ---
             int int_alu = (op == EIR_OP_ADD || op == EIR_OP_SUB || op == EIR_OP_MUL || op == EIR_OP_AND
                            || op == EIR_OP_OR || op == EIR_OP_XOR);
             if (int_alu) {
@@ -1712,9 +1711,9 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 int b_phys = src[1].is_imm ? -3 : int_phys(c, src[1].reg, &isb1);
                 int a_alias = (!src[0].is_imm && !isb0 && a_phys == r);
                 int b_alias = (!src[1].is_imm && !isb1 && b_phys == r);
-                // 32-bit ADD with the destination off both sources folds to one lea
-                // (issue #76): lea reads before it writes, and the 32-bit form
-                // truncates+zero-extends like the interpreter's mask.
+                // 32-bit ADD with the destination off both sources folds to one lea: lea
+                // reads before it writes, and the 32-bit form truncates+zero-extends like
+                // the interpreter's mask.
                 if (op == EIR_OP_ADD && wbits == 32 && r != S0G && !a_alias && !b_alias) {
                     if (a_phys >= 0 && b_phys >= 0) {
                         lea32_bis(&c->a, r, a_phys, b_phys, 0);
@@ -1785,14 +1784,14 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             }
 
-            // --- shifts (dst-direct, issue #74) ---
+            // --- shifts (dst-direct) ---
             if (op == EIR_OP_SHL || op == EIR_OP_LSHR || op == EIR_OP_ASHR) {
                 int r = int_result_reg(c, dst);
                 if (c->failed)
                     return -1;
                 int ext = (op == EIR_OP_SHL) ? 4 : (op == EIR_OP_LSHR ? 5 : 7);
-                // i32 in-range immediate count needs no lead-in or trailing movs (issue #76):
-                // register sources are already zero-extended (issue #74 invariant),
+                // i32 in-range immediate count needs no lead-in or trailing movs:
+                // register sources are already zero-extended (invariant),
                 // immediates mask at load, and the hardware re-zero-extends the result.
                 // Counts 32..63 keep the 64-bit path — the interpreter shifts by count&63,
                 // which a 32-bit form would mis-mask to count&31.
@@ -1809,11 +1808,11 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 }
                 // Read the count into rcx BEFORE the value write can clobber a count living in
                 // the destination register. The hardware masks a 64-bit count to 63, matching
-                // the interpreter's count & 63, so no explicit and (issue #76).
+                // the interpreter's count & 63, so no explicit and.
                 if (!src[1].is_imm)
                     load_int_reg(c, S1G, src[1].reg);
                 // value -> r, extended to width. For LSHR, immediates mask at load and 32-bit
-                // register values are already zero-extended (issue #74); narrower ones extend.
+                // register values are already zero-extended; narrower ones extend.
                 if (src[0].is_imm)
                     load_int_imm(c, r, op == EIR_OP_LSHR ? (src[0].ival & width_mask(wbits)) : src[0].ival);
                 else
@@ -1827,7 +1826,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 else
                     shift_cl(&c->a, 1, ext, r);
                 // LSHR of a value already zero-extended to wbits cannot set bits above wbits,
-                // so the trailing mask is dead (issue #76).
+                // so the trailing mask is dead.
                 if (op != EIR_OP_LSHR)
                     mask_reg(c, r, wbits);
                 int_result_store(c, dst, r);
@@ -1940,7 +1939,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             }
 
-            // --- float arithmetic (dst-direct, issue #74) ---
+            // --- float arithmetic (dst-direct) ---
             if (op == EIR_OP_FADD || op == EIR_OP_FSUB || op == EIR_OP_FMUL || op == EIR_OP_FDIV || op == EIR_OP_FMIN
                 || op == EIR_OP_FMAX) {
                 int is32 = (rty == EIR_T_F32);
@@ -2039,7 +2038,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     // int_operand only emit movs, never xor. Immediates load width-masked so
                     // the result never carries sleb sign-extension above the value's width:
                     // the direct-index load/store form needs 32-bit values to stay
-                    // zero-extended (issue #74).
+                    // zero-extended.
                     if (src[2].is_imm)
                         load_int_imm(c, S0G, src[2].ival & width_mask(wbits));
                     else
@@ -2064,7 +2063,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 case EIR_OP_SEXT: {
                     int r = int_result_reg(c, dst);
                     if (type_bits(aux) == 32) {
-                        // movsxd straight from the source phys reg (issue #74).
+                        // movsxd straight from the source phys reg.
                         int sp = int_operand(c, src[0].reg, r);
                         movsxd(&c->a, r, sp);
                     } else {
@@ -2078,8 +2077,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 case EIR_OP_ZEXT: {
                     int r = int_result_reg(c, dst);
                     load_int_reg(c, r, src[0].reg);
-                    // A 32-bit-typed source is already stored zero-extended (issue #74
-                    // invariant), so no re-zeroing mov (issue #76).
+                    // A 32-bit-typed source is already stored zero-extended by invariant,
+                    // so no re-zeroing mov.
                     if (type_bits(aux) != 32)
                         zext_reg(c, r, type_bits(aux));
                     int_result_store(c, dst, r);
@@ -2092,7 +2091,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     if (src[0].is_imm) {
                         load_int_imm(c, r, src[0].ival & width_mask(wbits)); // pre-masked
                     } else if (wbits == 32) {
-                        // One 32-bit mov truncates and re-zero-extends (issue #76), replacing
+                        // One 32-bit mov truncates and re-zero-extends, replacing
                         // the mov64 + self-mov pair.
                         int isb;
                         int sp = int_phys(c, src[0].reg, &isb);
@@ -2155,8 +2154,8 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 case EIR_OP_SITOFP:
                 case EIR_OP_UITOFP: {
                     // Convert straight off the pinned operand where the stored form already
-                    // has the right extension (issue #76): 64-bit sources as-is, 32-bit
-                    // unsigned by the issue-#74 zext invariant, 32-bit signed via one movsxd.
+                    // has the right extension: 64-bit sources as-is, 32-bit unsigned by the
+                    // zext invariant, 32-bit signed via one movsxd.
                     unsigned abits = type_bits(aux);
                     int sx;
                     if (abits == 64 || (op == EIR_OP_UITOFP && abits == 32)) {
@@ -2192,7 +2191,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     // cvttsd2si / cvttss2si. FPTOSI of an i32-or-narrower result uses the
                     // 32-bit form so an out-of-range input saturates to the 0x80000000
                     // integer indefinite, matching LLVM's lowering and the interpreter's
-                    // fptosi_x86 (issue #73). FPTOUI and 64-bit FPTOSI keep the 64-bit form —
+                    // fptosi_x86. FPTOUI and 64-bit FPTOSI keep the 64-bit form —
                     // LLVM lowers fptoui i32 through the 64-bit convert.
                     int cvt_w = (op == EIR_OP_FPTOSI && wbits <= 32) ? 0 : 1;
                     int r = int_result_reg(c, dst);
@@ -2234,13 +2233,13 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                     return 0;
                 }
                 case EIR_OP_GEP: {
-                    // Address chain (issue #74): compute in the destination with 32-bit adds.
+                    // Address chain: compute in the destination with 32-bit adds.
                     // A GEP result is a 32-bit VA and 32-bit ops keep the register
                     // zero-extended, so no trailing mask is needed.
                     int r = int_result_reg(c, dst);
                     if (c->failed)
                         return -1;
-                    // Fast path (issue #76): a 32-bit GEP over at most two phys-reg sources
+                    // Fast path: a 32-bit GEP over at most two phys-reg sources
                     // (+ any constants) is one 32-bit lea — lea reads every source before
                     // writing, so aliasing needs no staging, and the 32-bit form truncates
                     // mod 2^32 exactly like the interpreter's masked sum.
@@ -2375,10 +2374,10 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             unsigned dst = rs[0];
             // Effective VA. idx >= 0 addresses [r15 + idx + adisp], the disp folded into the
-            // instruction (issue #76; the guard bands absorb any 2^32 crossing, see
-            // EIR_JIT_GUARD). idx < 0 selects the absolute [r15+disp32] form. The base is
-            // narrowed into the scratch before folding (issue #119): a module may type an op
-            // i64 and hand in a base >= 2^32, which no guard band can contain (ADR 0006 §3).
+            // instruction (the guard bands absorb any 2^32 crossing, see EIR_JIT_GUARD).
+            // idx < 0 selects the absolute [r15+disp32] form. The base is narrowed into the
+            // scratch before folding: a module may type an op i64 and hand in a base
+            // >= 2^32, which no guard band can contain.
             int idx = S0G;
             int32_t adisp = 0;
             if (has_base && rs[1] != c->base_idx) {
@@ -2780,7 +2779,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return fail(c, "EIR br_cmp ran past stream end");
             *is_term = 1;
             if (emit) {
-                // Fused compare+branch (issue #74): branch straight off the compare's flags
+                // Fused compare+branch: branch straight off the compare's flags
                 // instead of materializing a boolean.
                 if (!is_fcmp) {
                     int cc = emit_icmp_flags(c, pred, type_bits(oty), rs[0], b_imm, rs[1], iimm);
@@ -2918,7 +2917,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 if (op == EIR_OP_RET)
                     emit_branch(c, 0, RET_TARGET);
                 else {
-                    // UNREACHABLE and TRAP (issue #86) both halt loudly: ud2 raises SIGILL,
+                    // UNREACHABLE and TRAP both halt loudly: ud2 raises SIGILL,
                     // matching the interpreter's abort. Neither may fall through.
                     e8(&c->a, 0x0F);
                     e8(&c->a, 0x0B); // ud2
@@ -2984,8 +2983,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 // IEEE correctly-rounded (and the interpreter's f32 widen-sqrt-narrow is safe
                 // from double rounding at 53 >= 2*24+2 bits), fabs is a sign-bit mask, and
                 // floor/ceil/trunc/nearbyint/rint are SSE4.1 roundp* modes. Skipping the
-                // save-all / call-out / restore-all matters in the precompute hot loops
-                // (issues #63/#74).
+                // save-all / call-out / restore-all matters in the precompute hot loops.
                 if ((rty == EIR_T_V2F64 || rty == EIR_T_V4F32) && nsrc == 1 && has_result
                     && (callee == EIR_CALL_SQRT || callee == EIR_CALL_FABS || (rmode >= 0 && host_has_sse41()))) {
                     if (rs[0] >= NINT_SLOT || (!arg[0].is_imm && arg[0].reg >= NINT_SLOT))
@@ -3176,7 +3174,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
                 return 0;
             }
             // Small fills stay unrolled (16 bytes for fluxerator): one pattern load, then
-            // stores with the offset folded into the addressing, no per-store bump (issue #76).
+            // stores with the offset folded into the addressing, no per-store bump.
             uint64_t pat8 = 0;
             for (int i = 0; i < 8; i++)
                 pat8 |= (uint64_t)b << (8 * i);
@@ -3573,7 +3571,7 @@ static int lower_one(Ctx* c, Cur* co, Cur* cr, Cur* ci, int emit, uint32_t blk, 
             if (slot >= EIR_SPILL_SLOTS_MAX)
                 return fail(c, "EIR spill slot index out of range");
             // Recorded in the block pre-scan, consumed by the prologue's zeroing of the
-            // reloaded slots (issue #123).
+            // reloaded slots.
             if (op == EIR_OP_RELOAD && slot + 1 > c->nreload)
                 c->nreload = (unsigned)slot + 1;
             if (!emit)
@@ -3684,7 +3682,7 @@ static int compile_function(Ctx* c, uint32_t fi) {
         modrm(a, 0, S0G, S1G);
         gpr_rsp(a, 1, 0x89, S0G, ALLOCA_SAVE_OFF);
     }
-    // Zero only registers below this function's used counts (issue #76): the stream never
+    // Zero only registers below this function's used counts: the stream never
     // reads a register at or above them, so the interpreter's fresh-zero-file semantics are
     // unobservable there.
     int zni = c->cur_int_regs < NINT_SLOT ? (int)c->cur_int_regs : NINT_SLOT;
@@ -3708,7 +3706,7 @@ static int compile_function(Ctx* c, uint32_t fi) {
     // Zero the spill slots this function RELOADs. `sub rsp, FRAME_BYTES` leaves the slot area
     // holding whatever the C stack had there (a saved rbp, a return address), so an unpaired
     // RELOAD would read it back into a guest register. The interpreter zeroes the same prefix,
-    // so the two engines agree (issue #123). The corpus never reloads a slot above 57.
+    // so the two engines agree. The corpus never reloads a slot above 57.
     if (c->nreload) {
         alu_rr(a, 1, 0x31, S0G, S0G); // xor r11, r11
         for (unsigned s = 0; s < c->nreload; s++) {
