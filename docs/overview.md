@@ -84,8 +84,10 @@ execution engines exist, with identical observable behavior:
 - **JIT backends** for x64 and aarch64, which compile EIR to native code at load
   time for near-native rendering speed.
 
-Both are dependency-free — no LLVM, no Wasm runtime, no OS-specific services
-beyond memory allocation and threads. The host application owns the audio
+Both are dependency-free — no Wasm runtime, no compiler framework, no
+OS-specific services beyond memory allocation and threads. The JITs are
+Ember's own code generators: nothing downstream of the `.emr` compiles
+through LLVM or any other external backend. The host application owns the audio
 device and the real-time clock; the player renders on a background thread and
 the host pulls finished frames.
 
@@ -124,7 +126,9 @@ The project splits into two halves with very different lifetimes:
   playback plugin, where these sources are vendored directly).
 - **The extraction pipeline** — depacker, per-family detectors, lifter,
   serializer, and the validation/oracle harness. Offline tooling; it needs
-  heavyweight dependencies (LLVM, Capstone, CPU emulation) that the player
-  never sees.
+  heavyweight dependencies the player never sees — Capstone for disassembly,
+  CPU emulation for the oracle, and LLVM, whose IR serves as the lifter's
+  intermediate form on the way to EIR (that is LLVM's only role: it never
+  generates the code that ships in or runs from an `.emr`).
 
 A host that only plays `.emr` files needs only the first half.
