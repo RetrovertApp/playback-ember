@@ -14,7 +14,7 @@ dependency-free library that plays it.
 ## The idea
 
 An intro's synth is just code: a routine that, given its embedded instrument and
-pattern data, fills a buffer with audio samples. Rather than emulating the whole
+song data, fills a buffer with audio samples. Rather than emulating the whole
 executable, Ember isolates exactly that routine and its data, translates the x86
 machine code into a portable intermediate representation, and stores both in the
 song file. Playback then means executing that translated code again. Because the
