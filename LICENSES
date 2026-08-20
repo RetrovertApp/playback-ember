@@ -1,0 +1,22 @@
+Retrovert integration
+=====================
+
+ember_plugin.c and the build integration are copyright Daniel Collin.
+
+Ember playback runtime
+======================
+
+The files in src/ember_* were extracted from Ember revision
+dcef54ed989e2a4a06c9a17cc447282d785567d8 and contain only its playback
+reader, EIR execution runtime, and supporting format definitions.
+
+Source: https://github.com/emoon/Ember
+Author: Daniel Collin
+
+zstd
+====
+
+external/zstd is the decompression-only C source subset from zstd v1.5.7.
+Its license is reproduced in external/zstd/LICENSE.
+
+Source: https://github.com/facebook/zstd/releases/tag/v1.5.7
