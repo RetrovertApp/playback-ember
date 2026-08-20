@@ -53,6 +53,7 @@ static RVProbeResult ember_probe_can_play(uint8_t* bytes, uint64_t size, const c
         return RVProbeResult_Unsupported;
     if (bytes[4] > EMBER_VERSION || total_size > INT32_MAX)
         return RVProbeResult_Unsupported;
+
     return RVProbeResult_Supported;
 }
 
@@ -74,9 +75,11 @@ static void ember_close(void* user_data) {
         eir_player_destroy(data->player);
         data->player = nullptr;
     }
+
     ember_free(&data->song);
     memset(&data->song, 0, sizeof(data->song));
     memset(&data->caps, 0, sizeof(data->caps));
+
     data->frame_offset = 0;
     data->scope_enabled = false;
 }
@@ -232,6 +235,7 @@ static int32_t ember_metadata(const char* url, const RVService* service_api) {
     double length = song.meta.sample_rate ? (double)song.meta.total_samples / song.meta.sample_rate : 0.0;
     rv_metadata_set_tag_f64(id, RV_METADATA_LENGTH_TAG, length);
     ember_free(&song);
+
     return 0;
 }
 
@@ -256,6 +260,7 @@ static void ember_static_init(const RVService* service_api) {
 
 static bool ember_get_structure(void* user_data, RVVizInfo* out) {
     EmberPluginData* data = (EmberPluginData*)user_data;
+
     if (data == nullptr || data->player == nullptr || out == nullptr)
         return false;
 
@@ -264,12 +269,14 @@ static bool ember_get_structure(void* user_data, RVVizInfo* out) {
     out->pattern_channel_count = 0;
     out->scope_channel_count = 1 + data->caps.channel_count;
     out->column_count = 0;
+
     if (data->song.has_tracker && data->song.tracker.track_count > 0) {
         out->caps
             |= RVVizCaps_PatternCells | RVVizCaps_WholeSongKnown | RVVizCaps_SeekablePreview | RVVizCaps_FutureKnown;
         out->pattern_channel_count = data->song.tracker.track_count;
         out->column_count = 1;
     }
+
     return true;
 }
 
@@ -299,6 +306,7 @@ static uint32_t ember_fill_channels(uint32_t total, const char* prefix, uint8_t 
         snprintf((char*)out[i].name, sizeof(out[i].name), "%s %u", prefix, i + 1);
         out[i].scope_width = width;
     }
+
     return count;
 }
 
@@ -306,26 +314,28 @@ static uint32_t ember_fill_channels(uint32_t total, const char* prefix, uint8_t 
 
 static uint32_t ember_get_pattern_channels(void* user_data, RVChannelDesc* out, uint32_t cap) {
     EmberPluginData* data = (EmberPluginData*)user_data;
+
     if (data == nullptr || !data->song.has_tracker)
         return 0;
+
     return ember_fill_channels(data->song.tracker.track_count, "Track", 0, out, cap);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static uint32_t ember_get_scope_channels(void* user_data, RVChannelDesc* out, uint32_t cap) {
-    EmberPluginData* data = (EmberPluginData*)user_data;
-    if (data == nullptr || data->player == nullptr || out == nullptr || cap == 0)
+    EmberPluginData* d = (EmberPluginData*)user_data;
+    if (d == nullptr || d->player == nullptr || out == nullptr || cap == 0)
         return 0;
 
     memset(&out[0], 0, sizeof(out[0]));
     memcpy(out[0].name, "Master", 6);
-    out[0].scope_width = (uint8_t)data->song.meta.num_channels;
+    out[0].scope_width = (uint8_t)d->song.meta.num_channels;
+
     if (cap == 1)
         return 1;
-    return 1
-           + ember_fill_channels(data->caps.channel_count, "Channel", (uint8_t)data->caps.channel_width, out + 1,
-                                 cap - 1);
+
+    return ember_fill_channels(d->caps.channel_count, "Channel", (uint8_t)d->caps.channel_width, out + 1, cap - 1) + 1;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
