@@ -6,12 +6,20 @@ ember_plugin.c and the build integration are copyright Daniel Collin.
 Ember playback runtime
 ======================
 
-The files in src/ember_* were extracted from Ember revision
-dcef54ed989e2a4a06c9a17cc447282d785567d8 and contain only its playback
-reader, EIR execution runtime, and supporting format definitions.
+The files in include/ember/ and src/ were extracted from emoon/ember revision
+577b6f7e21b6b51b7cc8dcbdf60dc99677f69aa2 and contain the playback reader, EIR
+execution runtime, Pulsejet/GSM decoders, and supporting format definitions.
 
-Source: https://github.com/emoon/Ember
+Source: https://github.com/emoon/ember
 Author: Daniel Collin
+License: MIT (see THIRD_PARTY_NOTICES.md / upstream LICENSE)
+
+Pulsejet
+========
+
+src/ember_pulsejet.h and src/ember_pulsejet.c are a pure C11 port of
+logicomacorp/pulsejet (MIT License, Copyright (c) 2021 Logicoma). See
+THIRD_PARTY_NOTICES.md for the full license text.
 
 zstd
 ====

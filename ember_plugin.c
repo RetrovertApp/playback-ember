@@ -6,16 +6,14 @@
 #define nullptr ((void*)0)
 #endif
 
+#include <ember/ember.h>
 #include <retrovert/io.h>
 #include <retrovert/log.h>
 #include <retrovert/metadata.h>
 #include <retrovert/playback.h>
 #include <retrovert/service.h>
 
-#include "src/ember_eir.h"
-#include "src/ember_format.h"
-#include "src/ember_player_eir.h"
-#include "src/ember_reader.h"
+#include "ember_format.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -31,12 +29,36 @@ RV_PLUGIN_USE_LOG_API();
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 typedef struct EmberPluginData {
-    Ember_Song song;
-    EirPlayerState* player;
-    Ember_EirPlaybackCaps caps;
-    u32 frame_offset;
+    EmSong* song;
+    EmPlayer* player;
+    EmSongInfo info;
+    EmPlaybackCaps caps;
+    const EmTracker* tracker;
+    uint32_t frame_offset;
     bool scope_enabled;
 } EmberPluginData;
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+static void ember_log_cb(EmLogLevel level, const char* msg, void* user_data) {
+    (void)user_data;
+    if (g_rv_log == nullptr || msg == nullptr)
+        return;
+
+    switch (level) {
+        case EMBER_LOG_ERROR:
+            rv_error("%s", msg);
+            break;
+        case EMBER_LOG_WARN:
+            rv_warn("%s", msg);
+            break;
+        case EMBER_LOG_INFO:
+            rv_info("%s", msg);
+            break;
+        default:
+            break;
+    }
+}
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -49,7 +71,7 @@ static const char* ember_supported_extensions(void) {
 static RVProbeResult ember_probe_can_play(uint8_t* bytes, uint64_t size, const char* url, uint64_t total_size) {
     (void)url;
 
-    if (bytes == nullptr || size < sizeof(Ember_FileHeader) || memcmp(bytes, "EMBR", 4) != 0)
+    if (bytes == nullptr || size < sizeof(EmFileHeader) || memcmp(bytes, "EMBR", 4) != 0)
         return RVProbeResult_Unsupported;
     if (bytes[4] > EMBER_VERSION || total_size > INT32_MAX)
         return RVProbeResult_Unsupported;
@@ -72,14 +94,18 @@ static void ember_close(void* user_data) {
         return;
 
     if (data->player != nullptr) {
-        eir_player_destroy(data->player);
+        ember_player_destroy(data->player);
         data->player = nullptr;
     }
 
-    ember_free(&data->song);
-    memset(&data->song, 0, sizeof(data->song));
-    memset(&data->caps, 0, sizeof(data->caps));
+    if (data->song != nullptr) {
+        ember_free(data->song);
+        data->song = nullptr;
+    }
 
+    memset(&data->info, 0, sizeof(data->info));
+    memset(&data->caps, 0, sizeof(data->caps));
+    data->tracker = nullptr;
     data->frame_offset = 0;
     data->scope_enabled = false;
 }
@@ -96,10 +122,8 @@ static int32_t ember_destroy(void* user_data) {
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-static bool ember_song_is_playable(const Ember_Song* song) {
-    return song->eir_section != nullptr && song->eir_size != 0 && song->meta.sample_rate != 0
-           && song->meta.total_samples != 0 && song->meta.num_channels > 0 && song->meta.num_channels <= 2
-           && (song->meta.output_sample_size == 2 || song->meta.output_sample_size == 4);
+static bool ember_song_is_playable(const EmSongInfo* info) {
+    return info->sample_rate != 0 && info->total_samples != 0 && info->num_channels > 0 && info->num_channels <= 2;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -117,30 +141,38 @@ static int32_t ember_open(void* user_data, const char* url, uint32_t subsong, co
     }
 
     ember_close(data);
-    int load_rc = ember_load_memory(&data->song, read.data, read.data_size);
+    EmLoadResult load = ember_load_memory(read.data, read.data_size);
     rv_io_free_url_to_memory(read.data);
-    if (load_rc != 0 || !ember_song_is_playable(&data->song)) {
+    if (load.status != EMBER_LOAD_OK || load.song == nullptr) {
+        rv_error("Invalid or unplayable Ember file: %s", url);
+        ember_free(load.song);
+        return -1;
+    }
+
+    data->song = load.song;
+    data->info = ember_song_info(data->song);
+    if (!ember_song_is_playable(&data->info)) {
         rv_error("Invalid or unplayable Ember file: %s", url);
         ember_close(data);
         return -1;
     }
 
-    data->player = eir_player_create(&data->song);
+    data->tracker = ember_song_tracker(data->song);
+    data->player = ember_player_create(data->song);
     if (data->player == nullptr) {
-        rv_error("Failed to create Ember EIR player for %s", url);
+        rv_error("Failed to create Ember player for %s", url);
         ember_close(data);
         return -1;
     }
 
-    data->caps = eir_player_caps(data->player);
-    if (eir_player_start(data->player) != 0) {
+    data->caps = ember_player_caps(data->player);
+    if (ember_player_start(data->player) != 0) {
         rv_error("Failed to start Ember render for %s", url);
         ember_close(data);
         return -1;
     }
 
-    rv_info("Opened Ember song %s (%u frames at %u Hz)", url, data->song.meta.total_samples,
-            data->song.meta.sample_rate);
+    rv_info("Opened Ember song %s (%u frames at %u Hz)", url, data->caps.total_samples, data->caps.sample_rate);
     return 0;
 }
 
@@ -149,39 +181,35 @@ static int32_t ember_open(void* user_data, const char* url, uint32_t subsong, co
 static RVReadInfo ember_read_data(void* user_data, RVReadData dest) {
     EmberPluginData* data = (EmberPluginData*)user_data;
     RVAudioFormat format = { RVAudioStreamFormat_F32, 0, 0 };
-    if (data != nullptr) {
-        format.channel_count = data->song.meta.num_channels;
-        format.sample_rate = data->song.meta.sample_rate;
+    if (data != nullptr && data->player != nullptr) {
+        // Ember always outputs interleaved stereo float32.
+        format.channel_count = 2;
+        format.sample_rate = data->caps.sample_rate;
     }
 
     if (data == nullptr || data->player == nullptr || dest.channels_output == nullptr)
         return (RVReadInfo) { format, 0, RVReadStatus_Error };
-    if (data->frame_offset >= data->song.meta.total_samples)
+    if (data->frame_offset >= data->caps.total_samples)
         return (RVReadInfo) { format, 0, RVReadStatus_Finished };
 
-    bool done = eir_player_is_done(data->player);
-    if (done && eir_player_render_result(data->player) != 0)
-        return (RVReadInfo) { format, 0, RVReadStatus_Error };
-
-    u32 available = done || data->caps.is_progressive ? eir_player_frames_available(data->player) : 0;
+    bool done = ember_player_is_done(data->player);
+    uint32_t available = (done || data->caps.is_progressive) ? ember_player_frames_available(data->player) : 0;
     if (available <= data->frame_offset)
-        return (RVReadInfo) { format, 0, RVReadStatus_DecodingRequest };
+        return (RVReadInfo) { format, 0, done ? RVReadStatus_Error : RVReadStatus_DecodingRequest };
 
-    u32 frame_bytes = sizeof(float) * format.channel_count;
-    u32 capacity = frame_bytes ? dest.channels_output_max_bytes_size / frame_bytes : 0;
-    u32 requested = dest.info.frame_count < capacity ? dest.info.frame_count : capacity;
-    u32 ready = available - data->frame_offset;
+    uint32_t frame_bytes = sizeof(float) * format.channel_count;
+    uint32_t capacity = dest.channels_output_max_bytes_size / frame_bytes;
+    uint32_t requested = dest.info.frame_count < capacity ? dest.info.frame_count : capacity;
+    uint32_t ready = available - data->frame_offset;
     if (requested > ready)
         requested = ready;
     if (requested == 0)
         return (RVReadInfo) { format, 0, RVReadStatus_Ok };
 
-    u32 read = eir_player_read(data->player, data->frame_offset, requested, (float*)dest.channels_output);
-    if (read == 0) {
-        if (eir_player_is_done(data->player) && eir_player_render_result(data->player) < 0)
-            return (RVReadInfo) { format, 0, RVReadStatus_Error };
-        return (RVReadInfo) { format, 0, RVReadStatus_DecodingRequest };
-    }
+    uint32_t read = ember_player_read(data->player, data->frame_offset, requested, (float*)dest.channels_output);
+    if (read == 0)
+        return (RVReadInfo) { format, 0, RVReadStatus_Error };
+
     data->frame_offset += read;
     return (RVReadInfo) { format, read, RVReadStatus_Ok };
 }
@@ -190,22 +218,27 @@ static RVReadInfo ember_read_data(void* user_data, RVReadData dest) {
 
 static int64_t ember_seek(void* user_data, int64_t ms) {
     EmberPluginData* data = (EmberPluginData*)user_data;
-    if (data == nullptr || data->player == nullptr || data->song.meta.sample_rate == 0)
+    if (data == nullptr || data->player == nullptr || data->caps.sample_rate == 0)
         return 0;
 
+    uint32_t target;
     if (ms <= 0) {
-        data->frame_offset = 0;
+        target = 0;
     } else {
-        u64 target;
-        u64 last_ms = ((u64)data->song.meta.total_samples * 1000u + data->song.meta.sample_rate - 1)
-                      / data->song.meta.sample_rate;
-        if ((u64)ms >= last_ms)
-            target = data->song.meta.total_samples;
+        uint64_t last_ms
+            = ((uint64_t)data->caps.total_samples * 1000u + data->caps.sample_rate - 1) / data->caps.sample_rate;
+        if ((uint64_t)ms >= last_ms)
+            target = data->caps.total_samples;
         else
-            target = (u64)ms * data->song.meta.sample_rate / 1000u;
-        data->frame_offset = (u32)target;
+            target = (uint32_t)((uint64_t)ms * data->caps.sample_rate / 1000u);
     }
-    return (int64_t)((u64)data->frame_offset * 1000u / data->song.meta.sample_rate);
+
+    if (ember_player_seek(data->player, target) == 0)
+        data->frame_offset = target;
+    else
+        rv_error("Failed to seek Ember song to %u frames", target);
+
+    return (int64_t)((uint64_t)data->frame_offset * 1000u / data->caps.sample_rate);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -216,25 +249,26 @@ static int32_t ember_metadata(const char* url, const RVService* service_api) {
     if (read.data == nullptr)
         return -1;
 
-    Ember_Song song;
-    int rc = ember_load_memory(&song, read.data, read.data_size);
+    EmLoadResult load = ember_load_memory(read.data, read.data_size);
     rv_io_free_url_to_memory(read.data);
-    if (rc != 0) {
+    if (load.status == EMBER_LOAD_ERROR || load.song == nullptr) {
+        ember_free(load.song);
         return -1;
     }
 
+    EmSongInfo info = ember_song_info(load.song);
     RVMetadataId id = rv_metadata_create_url(url);
     rv_metadata_set_tag(id, RV_METADATA_SONGTYPE_TAG, "Ember");
     rv_metadata_set_tag(id, RV_METADATA_AUTHORINGTOOL_TAG, "Ember");
-    if (song.title[0] != '\0')
-        rv_metadata_set_tag(id, RV_METADATA_TITLE_TAG, song.title);
-    if (song.author[0] != '\0')
-        rv_metadata_set_tag(id, RV_METADATA_ARTIST_TAG, song.author);
-    if (song.comment[0] != '\0')
-        rv_metadata_set_tag(id, RV_METADATA_MESSAGE_TAG, song.comment);
-    double length = song.meta.sample_rate ? (double)song.meta.total_samples / song.meta.sample_rate : 0.0;
+    if (info.title[0] != '\0')
+        rv_metadata_set_tag(id, RV_METADATA_TITLE_TAG, info.title);
+    if (info.author[0] != '\0')
+        rv_metadata_set_tag(id, RV_METADATA_ARTIST_TAG, info.author);
+    if (info.comment[0] != '\0')
+        rv_metadata_set_tag(id, RV_METADATA_MESSAGE_TAG, info.comment);
+    double length = info.sample_rate ? (double)info.total_samples / info.sample_rate : 0.0;
     rv_metadata_set_tag_f64(id, RV_METADATA_LENGTH_TAG, length);
-    ember_free(&song);
+    ember_free(load.song);
 
     return 0;
 }
@@ -253,6 +287,14 @@ static void ember_static_init(const RVService* service_api) {
     rv_init_log_api(service_api);
     rv_init_io_api(service_api);
     rv_init_metadata_api(service_api);
+    ember_set_log_level(EMBER_LOG_WARN);
+    ember_set_log_callback(ember_log_cb, nullptr);
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+static void ember_static_destroy(void) {
+    ember_set_log_callback(nullptr, nullptr);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -270,10 +312,10 @@ static bool ember_get_structure(void* user_data, RVVizInfo* out) {
     out->scope_channel_count = 1 + data->caps.channel_count;
     out->column_count = 0;
 
-    if (data->song.has_tracker && data->song.tracker.track_count > 0) {
+    if (data->tracker != nullptr && data->tracker->track_count > 0) {
         out->caps
             |= RVVizCaps_PatternCells | RVVizCaps_WholeSongKnown | RVVizCaps_SeekablePreview | RVVizCaps_FutureKnown;
-        out->pattern_channel_count = data->song.tracker.track_count;
+        out->pattern_channel_count = data->tracker->track_count;
         out->column_count = 1;
     }
 
@@ -284,7 +326,7 @@ static bool ember_get_structure(void* user_data, RVVizInfo* out) {
 
 static uint32_t ember_get_columns(void* user_data, RVColumnDesc* out, uint32_t cap) {
     EmberPluginData* data = (EmberPluginData*)user_data;
-    if (data == nullptr || !data->song.has_tracker || out == nullptr || cap == 0)
+    if (data == nullptr || data->tracker == nullptr || out == nullptr || cap == 0)
         return 0;
     memset(out, 0, sizeof(*out));
     memcpy(out->label, "Note", 4);
@@ -315,10 +357,10 @@ static uint32_t ember_fill_channels(uint32_t total, const char* prefix, uint8_t 
 static uint32_t ember_get_pattern_channels(void* user_data, RVChannelDesc* out, uint32_t cap) {
     EmberPluginData* data = (EmberPluginData*)user_data;
 
-    if (data == nullptr || !data->song.has_tracker)
+    if (data == nullptr || data->tracker == nullptr)
         return 0;
 
-    return ember_fill_channels(data->song.tracker.track_count, "Track", 0, out, cap);
+    return ember_fill_channels(data->tracker->track_count, "Track", 0, out, cap);
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -330,7 +372,7 @@ static uint32_t ember_get_scope_channels(void* user_data, RVChannelDesc* out, ui
 
     memset(&out[0], 0, sizeof(out[0]));
     memcpy(out[0].name, "Master", 6);
-    out[0].scope_width = (uint8_t)d->song.meta.num_channels;
+    out[0].scope_width = 2;
 
     if (cap == 1)
         return 1;
@@ -340,22 +382,23 @@ static uint32_t ember_get_scope_channels(void* user_data, RVChannelDesc* out, ui
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-static u32 ember_playhead_sample(const EmberPluginData* data) {
-    if (data->frame_offset < data->song.meta.total_samples)
+static uint32_t ember_playhead_sample(const EmberPluginData* data) {
+    if (data->frame_offset < data->caps.total_samples)
         return data->frame_offset;
-    return data->song.meta.total_samples ? data->song.meta.total_samples - 1 : 0;
+    return data->caps.total_samples ? data->caps.total_samples - 1 : 0;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 static bool ember_get_position(void* user_data, RVTrackerPosition* out) {
     EmberPluginData* data = (EmberPluginData*)user_data;
-    if (data == nullptr || !data->song.has_tracker || out == nullptr)
+    if (data == nullptr || data->tracker == nullptr || out == nullptr)
         return false;
 
-    const Ember_Tracker* tracker = &data->song.tracker;
-    Ember_TrackerPos pos = ember_tracker_position(&data->song, ember_playhead_sample(data));
-    if (tracker->track_count == 0 || pos.order_pos >= tracker->order_len || tracker->pattern_size == 0)
+    const EmTracker* tracker = data->tracker;
+    EmTrackerPos pos = ember_tracker_position(data->song, ember_playhead_sample(data));
+    if (tracker->track_count == 0 || tracker->order_list == nullptr || pos.order_pos >= tracker->order_len
+        || tracker->pattern_size == 0)
         return false;
 
     out->order = pos.order_pos;
@@ -377,7 +420,7 @@ static uint32_t ember_get_channel_rows(void* user_data, uint32_t* out, uint32_t 
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-static void ember_render_note(const Ember_TrakRow* row, RVPatternCell* cell) {
+static void ember_render_note(const EmTrakRow* row, RVPatternCell* cell) {
     static const char* names[12] = { "C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-" };
     memset(cell, 0, sizeof(*cell));
     switch (row->kind) {
@@ -406,11 +449,14 @@ static void ember_render_note(const Ember_TrakRow* row, RVPatternCell* cell) {
 static uint32_t ember_get_cells(void* user_data, int32_t channel, uint32_t row_lo, uint32_t row_hi, RVPatternCell* out,
                                 uint32_t cap) {
     EmberPluginData* data = (EmberPluginData*)user_data;
-    if (data == nullptr || !data->song.has_tracker || out == nullptr)
+    if (data == nullptr || data->tracker == nullptr || out == nullptr)
         return 0;
 
-    const Ember_Tracker* tracker = &data->song.tracker;
-    Ember_TrackerPos pos = ember_tracker_position(&data->song, ember_playhead_sample(data));
+    const EmTracker* tracker = data->tracker;
+    if (tracker->order_list == nullptr || tracker->rows == nullptr)
+        return 0;
+
+    EmTrackerPos pos = ember_tracker_position(data->song, ember_playhead_sample(data));
     if (pos.order_pos >= tracker->order_len)
         return 0;
     if (row_hi > tracker->pattern_size)
@@ -428,12 +474,12 @@ static uint32_t ember_get_cells(void* user_data, int32_t channel, uint32_t row_l
         for (uint32_t ch = channel_lo; ch < channel_hi; ch++) {
             if (written >= cap)
                 return written;
-            uint32_t pattern = tracker->order_list[(u64)ch * tracker->order_len + pos.order_pos];
+            uint32_t pattern = tracker->order_list[(uint64_t)ch * tracker->order_len + pos.order_pos];
             if (pattern >= tracker->pattern_count) {
                 memset(&out[written++], 0, sizeof(*out));
                 continue;
             }
-            const Ember_TrakRow* source = &tracker->rows[(u64)pattern * tracker->pattern_size + row];
+            const EmTrakRow* source = &tracker->rows[(uint64_t)pattern * tracker->pattern_size + row];
             ember_render_note(source, &out[written++]);
         }
     }
@@ -456,19 +502,19 @@ static uint32_t ember_get_scope_samples(void* user_data, int32_t channel, float*
         || data->frame_offset == 0)
         return 0;
 
-    u32 end = data->frame_offset - 1;
+    uint32_t end = data->frame_offset - 1;
     if (channel == 0) {
-        u32 width = data->song.meta.num_channels;
-        u32 frames = width ? cap / width : 0;
-        return eir_player_master_scope(data->player, end, frames, out) * width;
+        const uint32_t width = 2;
+        uint32_t frames = cap / width;
+        return ember_player_master_scope(data->player, end, frames, out) * width;
     }
 
-    u32 scope_channel = (u32)channel - 1;
-    u32 width = data->caps.channel_width;
+    uint32_t scope_channel = (uint32_t)channel - 1;
+    uint32_t width = data->caps.channel_width;
     if (scope_channel >= data->caps.channel_count || width == 0)
         return 0;
-    u32 frames = cap / width;
-    return eir_player_channel_scope(data->player, scope_channel, end, frames, out) * width;
+    uint32_t frames = cap / width;
+    return ember_player_channel_scope(data->player, scope_channel, end, frames, out) * width;
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -477,7 +523,7 @@ static RVPlaybackPlugin g_ember_plugin = {
     RV_PLAYBACK_PLUGIN_API_VERSION,
     "ember",
     "0.0.1",
-    "Ember EIR 5",
+    "Ember EIR 6",
     ember_probe_can_play,
     ember_supported_extensions,
     ember_create,
@@ -490,7 +536,7 @@ static RVPlaybackPlugin g_ember_plugin = {
     ember_metadata,
     ember_static_init,
     nullptr, // settings_updated
-    nullptr, // static_destroy
+    ember_static_destroy,
     ember_get_structure,
     ember_get_columns,
     ember_get_pattern_channels,

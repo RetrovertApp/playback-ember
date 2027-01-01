@@ -61,19 +61,23 @@ An `.emr` (magic `EMBR`) is a sectioned container:
 - **INFO** — optional title / author / comment.
 - **META** — playback parameters: sample rate, song length, render shape,
   channel layout.
-- **PDAT** — the synth's data: whatever the original code read — instrument
-  definitions, the song's note/sequence data in the synth's native form,
-  precomputed tables.
+- **PDAT / PDTS** — the synth's data: whatever the original code read —
+  instrument definitions, the song's note/sequence data in the synth's native
+  form, precomputed tables (`PDTS` stores sparse chunks to omit large zero gaps).
 - **EIR** — the code payload: the lifted synth as Ember IR.
 - **TRAK** — optional decoded tracker model (patterns, order lists, rows), for
   synth families that have a tracker structure worth displaying.
+- **TRKX** — optional extended tracker metadata and planar streams (volume,
+  instrument, effects).
 
-A song file is treated as **hostile input**: it may arrive from anywhere, so the
-loader and the code payload's validator ensure a malformed file can at worst
-fail to load or fault in a controlled way — it can never hand an attacker
-arbitrary code execution, even though the format literally contains code.
-Executing that code is safe because EIR is validated before execution and can
-only touch its own sandboxed memory.
+Unlike traditional music players that only parse song data, Ember executes code
+embedded in `.emr` files — and by default JIT-compiles that code to native
+machine instructions in-process on Linux and macOS (x86-64 and AArch64).
+Although payloads are validated at load time and run over an OS guard-banded
+memory reservation, a JIT compiler carries a larger attack surface than a purely
+data-driven player. Only play `.emr` files from sources you trust, or disable
+the JIT (`-DEMBER_JIT_ENABLE=OFF` / `EMBER_EIR_ENGINE=interp`) and isolate
+playback in a sandboxed process when handling untrusted files.
 
 ## Playback
 
