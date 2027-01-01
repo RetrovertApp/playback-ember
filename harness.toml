@@ -1,0 +1,9 @@
+[plugin]
+name = "ember"
+
+[data]
+entries = []
+
+[[fixtures]]
+file = "fixtures/retrovert_selftest.emr"
+sha256 = "007bcfbc3e1ad1f4831072a07fc1ddedd758ac929cc98f01dcd1d138c9f5962f"

@@ -2,6 +2,10 @@
 // Retrovert Ember Playback Plugin
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 199309L
+#endif
+
 #ifndef nullptr
 #define nullptr ((void*)0)
 #endif
@@ -19,6 +23,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <time.h>
+#endif
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -178,6 +191,19 @@ static int32_t ember_open(void* user_data, const char* url, uint32_t subsong, co
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+static void ember_sleep_ms(uint32_t ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000u;
+    ts.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    nanosleep(&ts, nullptr);
+#endif
+}
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
 static RVReadInfo ember_read_data(void* user_data, RVReadData dest) {
     EmberPluginData* data = (EmberPluginData*)user_data;
     RVAudioFormat format = { RVAudioStreamFormat_F32, 0, 0 };
@@ -192,10 +218,17 @@ static RVReadInfo ember_read_data(void* user_data, RVReadData dest) {
     if (data->frame_offset >= data->caps.total_samples)
         return (RVReadInfo) { format, 0, RVReadStatus_Finished };
 
+    // Wait for the background render worker to publish frames so hosts that do
+    // not retry RVReadStatus_DecodingRequest with backoff still stream cleanly.
     bool done = ember_player_is_done(data->player);
     uint32_t available = (done || data->caps.is_progressive) ? ember_player_frames_available(data->player) : 0;
+    while (available <= data->frame_offset && !done) {
+        ember_sleep_ms(1u);
+        done = ember_player_is_done(data->player);
+        available = (done || data->caps.is_progressive) ? ember_player_frames_available(data->player) : 0;
+    }
     if (available <= data->frame_offset)
-        return (RVReadInfo) { format, 0, done ? RVReadStatus_Error : RVReadStatus_DecodingRequest };
+        return (RVReadInfo) { format, 0, RVReadStatus_Error };
 
     uint32_t frame_bytes = sizeof(float) * format.channel_count;
     uint32_t capacity = dest.channels_output_max_bytes_size / frame_bytes;
